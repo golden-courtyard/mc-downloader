@@ -10,7 +10,7 @@
 //! **这里只断言契约，不复制实现**：`(concurrency / n).max(1)` 的分母兜底与
 //! 下限 1 是行为契约；具体怎么除不在测试的关心范围内。
 
-use mc_downloader::download::{DEFAULT_CONCURRENCY, DownloadOpts};
+use mc_downloader::download::{DEFAULT_CONCURRENCY, DownloadOpts, WriteOrder};
 use rstest::rstest;
 
 /// 默认 16 并发按任务数均分 —— 边界表。
@@ -89,6 +89,8 @@ fn split_for_keeps_every_other_field() {
         concurrency: DEFAULT_CONCURRENCY,
         piece_conns: 9,
         adaptive: true,
+        write_order: WriteOrder::Sorted,
+        write_queue: 3,
         timeout_secs: 5,
         continue_on_error: true,
         max_speed: Some(1024 * 1024),
@@ -103,6 +105,8 @@ fn split_for_keeps_every_other_field() {
     assert_eq!(s.retries, src.retries);
     assert_eq!(s.piece_conns, src.piece_conns);
     assert_eq!(s.adaptive, src.adaptive);
+    assert_eq!(s.write_order, src.write_order);
+    assert_eq!(s.write_queue, src.write_queue);
     assert_eq!(s.timeout_secs, src.timeout_secs);
     assert_eq!(s.continue_on_error, src.continue_on_error);
     assert_eq!(s.max_speed, src.max_speed);

@@ -2,8 +2,9 @@ mod commands;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use mc_downloader::download::DownloadOpts;
+use mc_downloader::download::{DEFAULT_WRITE_QUEUE, DownloadOpts, WriteOrder};
 use mc_downloader::{config, pack, progress, settings, summary};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -35,6 +36,14 @@ struct Args {
     /// 自适应连接数（AIMD：快则 +1，慢则减半；worker 上限为 2×piece-conns）
     #[arg(long, global = true)]
     adaptive: Option<bool>,
+
+    /// 分片落盘顺序（默认自动：机械盘 sorted，SSD arrival）
+    #[arg(long, global = true, value_enum, value_name = "ORDER")]
+    write_order: Option<CliWriteOrder>,
+
+    /// 按片序写的队列容量（默认 8）。队列满时下载 worker 等写盘，而不是继续堆积内存
+    #[arg(long, global = true, value_name = "N")]
+    write_queue: Option<NonZeroUsize>,
 
     /// 建连超时与单次读超时（秒，默认 30）。不是整请求总时限
     #[arg(long, global = true)]
@@ -94,6 +103,21 @@ struct Args {
     /// 子命令（`--print-config` 时可以不写）
     #[command(subcommand)]
     cmd: Option<Cmd>,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum CliWriteOrder {
+    Sorted,
+    Arrival,
+}
+
+impl From<CliWriteOrder> for WriteOrder {
+    fn from(value: CliWriteOrder) -> Self {
+        match value {
+            CliWriteOrder::Sorted => Self::Sorted,
+            CliWriteOrder::Arrival => Self::Arrival,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -279,6 +303,12 @@ async fn main() -> Result<()> {
     // `--if-range` 不进配置文件：它是"这次要不要冒险"的选择，不是机器默认值
     merged.opts.if_range = args.if_range;
     merged.opts.require_sha1 = args.require_sha1;
+    // 写序也按本次目标盘决定，所以只做命令行覆盖；不写进用户级配置。
+    merged.opts.write_order = args.write_order.map(Into::into).unwrap_or_default();
+    merged.opts.write_queue = args
+        .write_queue
+        .map(NonZeroUsize::get)
+        .unwrap_or(DEFAULT_WRITE_QUEUE);
     if args.print_config {
         let src = match &loaded.path {
             Some(p) => p.display().to_string(),
