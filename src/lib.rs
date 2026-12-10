@@ -4,7 +4,6 @@
 //! 逻辑全部住在这里，**为的是可测**——bin crate 的模块无法写集成测试。
 
 pub mod config;
-pub mod curseforge;
 pub mod download;
 pub mod fabric;
 pub mod forge;
@@ -13,6 +12,7 @@ pub mod manifest;
 pub mod motw;
 pub mod neoforge;
 pub mod pack;
+pub use pack::curseforge;
 pub mod pathsafe;
 pub mod piece;
 pub mod progress;
