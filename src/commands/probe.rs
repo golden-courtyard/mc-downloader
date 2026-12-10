@@ -4,8 +4,9 @@ use anyhow::Result;
 use futures::StreamExt;
 
 use crate::commands::Ctx;
-use mc_downloader::download;
+use crate::download;
 
+/// 参数语义由 CLI 决定；这是给前端复用编排的入口。
 pub async fn run(urls: Vec<String>, seconds: u64, ctx: &Ctx) -> Result<()> {
     if urls.len() < 2 {
         anyhow::bail!(

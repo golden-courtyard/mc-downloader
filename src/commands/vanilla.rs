@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::commands::Ctx;
-use mc_downloader::settings::Sources;
-use mc_downloader::vanilla;
+use crate::settings::Sources;
+use crate::vanilla;
 
+/// 参数语义由 CLI 决定；这是给前端复用编排的入口。
 pub async fn run(version: String, dir: PathBuf, ctx: &Ctx) -> Result<()> {
     println!("[*] 目标版本 : {version}");
     println!("[*] 输出目录 : {}", dir.display());

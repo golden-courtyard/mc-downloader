@@ -6,6 +6,8 @@
 //! 为什么从 `main.rs` 里拆出来：`main.rs` 的 `match` 分支一度膨胀到 158 行，
 //! 加一个子命令就要动那个大文件；而每个分支本身是独立的、互不相干的。
 //! 拆完之后 `main.rs` 只剩「clap 定义 + 构造 Ctx + 分发」。
+//!
+//! 本模块住在 lib 中，供前端直接复用；参数语义仍由 CLI 决定。
 
 pub mod fetch;
 pub mod pack;
@@ -14,7 +16,7 @@ pub mod probe;
 pub mod run;
 pub mod vanilla;
 
-use mc_downloader::download::DownloadOpts;
+use crate::download::DownloadOpts;
 
 /// 命令执行的共用上下文。
 ///
@@ -22,10 +24,12 @@ use mc_downloader::download::DownloadOpts;
 /// **两者都来自同一份 CLI 参数**，但一个是行为、一个是文案 —— 分开存，
 /// 免得每个命令各自从 `Args` 里再拼一遍。
 pub struct Ctx {
+    /// 下载引擎的完整参数；由 CLI 合并（CLI > 脚本 > 配置文件 > 默认）后传入。
     pub opts: DownloadOpts,
+    /// 网络展示文案（`直连` 或代理地址），只用于人类可读输出。
     pub net: String,
-    /// [source]：下载源。**只有需要源的子命令才解析它** —— fetch 不该因为没有源而失败。
-    pub source: mc_downloader::settings::SourceSettings,
-    /// 配置文件路径（给「未配置源」的错误文案指路）
+    /// `[source]`：下载源。**只有需要源的子命令才解析它** —— fetch 不该因为没有源而失败。
+    pub source: crate::settings::SourceSettings,
+    /// 本次实际读取的配置文件路径；给 `Sources::resolve` 的「未配置源」错误指路。
     pub config_path: Option<std::path::PathBuf>,
 }

@@ -10,17 +10,18 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use mc_downloader::config::Tune;
-use mc_downloader::download::DownloadOpts;
-use mc_downloader::settings::{SourceSettings, Sources};
-use mc_downloader::summary::{self, SummaryConfig};
-use mc_downloader::version::SizeHint;
-use mc_downloader::{config, download, fabric, forge, neoforge, pack, url_list, vanilla, version};
+use crate::config::Tune;
+use crate::download::DownloadOpts;
+use crate::settings::{SourceSettings, Sources};
+use crate::summary::{self, SummaryConfig};
+use crate::version::SizeHint;
+use crate::{config, download, fabric, forge, neoforge, pack, url_list, vanilla, version};
 
 /// 执行脚本里的全部任务。
 ///
 /// `continue_on_error` 是**脚本级**开关（`continue_on_error = true`）：某个任务失败时是否继续。
 /// 为 true 时末尾汇总失败任务并以非零退出 —— 绝不"跳过失败还报成功"。
+/// 参数语义由 CLI 决定；这是给前端复用编排的入口。
 pub async fn execute(
     tasks: &[config::TaskSpec],
     parallel: bool,
@@ -267,7 +268,7 @@ fn apply_tune(base: &DownloadOpts, t: &Tune<'_>) -> Result<DownloadOpts> {
         o.timeout_secs = s;
     }
     if let Some(s) = t.max_speed {
-        o.max_speed = Some(mc_downloader::progress::parse_speed(s).ok_or_else(|| {
+        o.max_speed = Some(crate::progress::parse_speed(s).ok_or_else(|| {
             anyhow::anyhow!("任务里的 max_speed 解析失败：`{s}`（例：5M / 500K / 1048576）")
         })?);
     }
@@ -277,8 +278,8 @@ fn apply_tune(base: &DownloadOpts, t: &Tune<'_>) -> Result<DownloadOpts> {
 #[cfg(test)]
 mod summary_tests {
     use super::*;
-    use mc_downloader::config::TaskSpec;
-    use mc_downloader::summary::RunSummary;
+    use crate::config::TaskSpec;
+    use crate::summary::RunSummary;
 
     static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

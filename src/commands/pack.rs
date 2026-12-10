@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::commands::Ctx;
-use mc_downloader::pack;
-use mc_downloader::settings::Sources;
+use crate::pack;
+use crate::settings::Sources;
 
+/// 参数语义由 CLI 决定；这是给前端复用编排的入口。
 pub async fn run(file: PathBuf, dir: PathBuf, ctx: &Ctx) -> Result<()> {
     println!("[*] 输出目录 : {}", dir.display());
     println!("[*] 网络     : {}", ctx.net);
