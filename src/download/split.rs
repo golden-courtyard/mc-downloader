@@ -617,10 +617,11 @@ pub(super) async fn one_split(
         }
         m
     };
-    let pool = Arc::new(SourcePool::with_config(
+    let pool = Arc::new(SourcePool::with_share(
         &mirrors,
         opts.source_probe_threshold,
         Duration::from_secs(opts.source_cooldown_secs),
+        opts.source_share,
     ));
     let mut summary_pool = crate::summary::watch_pool(pool.clone());
     if mirrors.len() > 1 {

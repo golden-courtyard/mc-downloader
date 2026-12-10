@@ -11,6 +11,7 @@
 //! 下限 1 是行为契约；具体怎么除不在测试的关心范围内。
 
 use mc_downloader::download::{DEFAULT_CONCURRENCY, DownloadOpts, WriteOrder};
+use mc_downloader::source::SourceShare;
 use rstest::rstest;
 
 /// 默认 16 并发按任务数均分 —— 边界表。
@@ -99,6 +100,7 @@ fn split_for_keeps_every_other_field() {
         require_sha1: true,
         source_probe_threshold: 7,
         source_cooldown_secs: 11,
+        source_share: SourceShare::Off,
     };
     let s = src.split_for(3);
 
@@ -126,6 +128,7 @@ fn split_for_keeps_every_other_field() {
         s.source_cooldown_secs, src.source_cooldown_secs,
         "源冷却时长也要原样带过去"
     );
+    assert_eq!(s.source_share, src.source_share, "份额模式也要原样带过去");
 }
 
 /// 单调性：任务越多，单任务分到的并发只会更少（不会反而变多）。
