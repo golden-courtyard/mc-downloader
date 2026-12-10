@@ -6,9 +6,19 @@
 //!
 //! **分界**：`main` 负责"参数怎么解读"，本文件负责"任务怎么调度"。
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use sha1::Digest as _;
+use sha2::Sha256;
+use tokio::sync::Mutex;
 
 use crate::config::Tune;
 use crate::download::DownloadOpts;
@@ -16,6 +26,469 @@ use crate::settings::{SourceSettings, Sources};
 use crate::summary::{self, SummaryConfig};
 use crate::version::SizeHint;
 use crate::{config, download, fabric, forge, neoforge, pack, url_list, vanilla, version};
+
+const RESUME_VERSION: u32 = 1;
+const RESUME_ID_HEX_LEN: usize = 16;
+
+/// 任务级续跑开关。`Off` 完全不读、不写 `.resume.json`。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResumeMode {
+    Auto,
+    Off,
+}
+
+/// `run` 的完整执行参数。
+///
+/// 用结构体而不是继续加函数参数：`execute` 原本已有 7 个参数，且
+/// clippy 的 `too_many_arguments` 会在第 8 个时报警。
+pub struct RunOptions<'a> {
+    pub parallel: bool,
+    pub continue_on_error: bool,
+    pub opts: &'a DownloadOpts,
+    pub src_cfg: &'a SourceSettings,
+    pub cfg_path: Option<&'a Path>,
+    pub summary_cfg: &'a SummaryConfig,
+    pub resume: ResumeMode,
+    pub resume_path: Option<&'a Path>,
+}
+
+/// 与脚本相邻的任务续跑记录：`jobs.toml` -> `jobs.toml.resume.json`。
+pub fn resume_path_for_script(script: &Path) -> PathBuf {
+    let mut name = script.as_os_str().to_os_string();
+    name.push(".resume.json");
+    PathBuf::from(name)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ResumeFile {
+    version: u32,
+    #[serde(default)]
+    tasks: BTreeMap<String, ResumeTask>,
+}
+
+impl Default for ResumeFile {
+    fn default() -> Self {
+        Self {
+            version: RESUME_VERSION,
+            tasks: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ResumeTask {
+    outputs: Vec<ResumeOutput>,
+}
+
+/// 一个任务产出的文件。`out` 必须是相对任务 `dir` 的安全路径。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ResumeOutput {
+    out: String,
+    bytes: u64,
+    #[serde(default)]
+    sha1: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct OutputSpec {
+    out: String,
+    sha1: Option<String>,
+    sha256: Option<String>,
+}
+
+struct ResumeStore {
+    path: PathBuf,
+    data: ResumeFile,
+    active: BTreeSet<String>,
+    write_warned: bool,
+}
+
+impl ResumeStore {
+    fn load(path: &Path, active: BTreeSet<String>) -> Self {
+        let data = match load_resume_file(path) {
+            Ok(data) => data,
+            Err(e) => {
+                eprintln!(
+                    "[!] 任务续跑记录损坏或不可读，按全量执行（{}）: {e}",
+                    path.display()
+                );
+                ResumeFile::default()
+            }
+        };
+        Self {
+            path: path.to_path_buf(),
+            data,
+            active,
+            write_warned: false,
+        }
+    }
+
+    fn record_completed(&mut self, identity: String, outputs: Vec<ResumeOutput>) {
+        if outputs.is_empty() {
+            return;
+        }
+        let active = self.active.clone();
+        self.data.tasks.retain(|id, _| active.contains(id));
+        self.data.tasks.insert(identity, ResumeTask { outputs });
+        if let Err(e) = self.persist()
+            && !self.write_warned
+        {
+            self.write_warned = true;
+            eprintln!("[!] 任务续跑记录写入失败（不影响下载结果，后续也不再重复提示）: {e}");
+        }
+    }
+
+    fn persist(&self) -> std::io::Result<()> {
+        let mut json = serde_json::to_vec_pretty(&self.data).map_err(std::io::Error::other)?;
+        json.push(b'\n');
+        atomic_write(&self.path, &json)
+    }
+}
+
+fn load_resume_file(path: &Path) -> Result<ResumeFile> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ResumeFile::default()),
+        Err(e) => return Err(e).with_context(|| format!("读取 {} 失败", path.display())),
+    };
+    let data: ResumeFile =
+        serde_json::from_slice(&raw).with_context(|| format!("解析 {} 失败", path.display()))?;
+    if data.version != RESUME_VERSION {
+        anyhow::bail!(
+            "不支持的续跑记录版本 {}（只支持 {}）",
+            data.version,
+            RESUME_VERSION
+        );
+    }
+    if let Some(id) = data.tasks.keys().find(|id| !valid_resume_id(id)) {
+        anyhow::bail!("续跑记录里有非法任务身份: {id}");
+    }
+    Ok(data)
+}
+
+fn valid_resume_id(id: &str) -> bool {
+    id.len() == RESUME_ID_HEX_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_with_hook(path, bytes, |_| Ok(()))
+}
+
+fn atomic_write_with_hook<F>(path: &Path, bytes: &[u8], before_rename: F) -> std::io::Result<()>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut temp_name = OsString::from(".");
+    if let Some(name) = path.file_name() {
+        temp_name.push(name);
+    }
+    temp_name.push(format!(".{}.{seq}.{nanos}.tmp", std::process::id()));
+    let temp = path.with_file_name(temp_name);
+
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        before_rename(&temp)?;
+        replace_file(&temp, path)
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn replace_file(temp: &Path, path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(temp, path) {
+        Ok(()) => Ok(()),
+        // 某些 Windows 文件系统 / 旧 Rust 后端不会自动替换已有目标。
+        // 删除后改名仍保证“任何可见文件都是完整 JSON”；最坏只会暂时没有记录。
+        Err(first) if path.exists() => {
+            std::fs::remove_file(path)?;
+            std::fs::rename(temp, path).map_err(|second| {
+                std::io::Error::new(
+                    second.kind(),
+                    format!("首次 rename 失败: {first}; 替换后 rename 失败: {second}"),
+                )
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn task_identity(index: usize, task: &config::TaskSpec) -> String {
+    let mut h = Sha256::new();
+    hash_field(&mut h, b"mc-downloader-task-resume-v1");
+    hash_field(&mut h, &(index as u64).to_le_bytes());
+    hash_field(&mut h, task_dir(task).as_bytes());
+
+    match task {
+        config::TaskSpec::Mc {
+            version, loader, ..
+        } => {
+            hash_field(&mut h, b"mc");
+            hash_field(&mut h, version.as_bytes());
+            hash_option(&mut h, loader.as_deref());
+        }
+        config::TaskSpec::Generic {
+            url,
+            urls_file,
+            name,
+            size,
+            mirrors,
+            ..
+        } => {
+            hash_field(&mut h, b"generic");
+            if let Some(url) = url {
+                hash_field(&mut h, b"url");
+                hash_field(&mut h, url.as_bytes());
+                hash_option(&mut h, name.as_deref());
+                hash_option(&mut h, size.map(|s| s.to_string()).as_deref());
+                hash_field(&mut h, &(mirrors.len() as u64).to_le_bytes());
+                for mirror in mirrors {
+                    hash_field(&mut h, mirror.as_bytes());
+                }
+            } else if let Some(list) = urls_file {
+                hash_field(&mut h, b"urls_file");
+                hash_field(&mut h, list.as_bytes());
+            }
+        }
+        config::TaskSpec::Pack { file, .. } => {
+            hash_field(&mut h, b"pack");
+            hash_field(&mut h, file.as_bytes());
+        }
+    }
+
+    let digest = hex::encode(h.finalize());
+    digest[..RESUME_ID_HEX_LEN].to_string()
+}
+
+fn hash_field(h: &mut Sha256, value: &[u8]) {
+    h.update((value.len() as u64).to_le_bytes());
+    h.update(value);
+}
+
+fn hash_option(h: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            h.update([1]);
+            hash_field(h, value.as_bytes());
+        }
+        None => h.update([0]),
+    }
+}
+
+fn task_dir(task: &config::TaskSpec) -> &str {
+    match task {
+        config::TaskSpec::Mc { dir, .. }
+        | config::TaskSpec::Generic { dir, .. }
+        | config::TaskSpec::Pack { dir, .. } => dir,
+    }
+}
+
+fn collect_outputs(root: &Path, specs: &[OutputSpec]) -> Result<Vec<ResumeOutput>> {
+    let mut seen = BTreeSet::new();
+    let mut outputs = Vec::new();
+    for spec in specs {
+        let full = crate::pathsafe::under_root(root, Path::new(&spec.out))
+            .with_context(|| format!("续跑记录输出路径不安全: {}", spec.out))?;
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("读取输出元数据失败: {}", full.display()));
+            }
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let out = normalized_relative(root, &spec.out)?;
+        if !seen.insert(out.clone()) {
+            continue;
+        }
+        outputs.push(ResumeOutput {
+            out,
+            bytes: meta.len(),
+            sha1: spec.sha1.clone(),
+            sha256: spec.sha256.clone(),
+        });
+    }
+    Ok(outputs)
+}
+
+fn collect_tree_outputs(root: &Path) -> Result<Vec<ResumeOutput>> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut paths = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .with_context(|| format!("扫描任务输出目录失败: {}", dir.display()))?
+        {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() && !is_ephemeral_output(&entry.path()) {
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .map_err(|_| {
+                        anyhow::anyhow!("输出路径不在任务目录内: {}", entry.path().display())
+                    })?
+                    .to_path_buf();
+                paths.push(rel);
+            }
+        }
+    }
+    paths.sort();
+    let specs: Vec<OutputSpec> = paths
+        .into_iter()
+        .map(|out| OutputSpec {
+            out: path_to_resume_string(&out),
+            sha1: None,
+            sha256: None,
+        })
+        .collect();
+    collect_outputs(root, &specs)
+}
+
+fn is_ephemeral_output(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.ends_with(".part")
+        || name.ends_with(".part.state")
+        || name.ends_with(".tmp")
+        || name.ends_with(".resume.json")
+        || name == ".mc-run-summary.json"
+}
+
+fn normalized_relative(root: &Path, raw: &str) -> Result<String> {
+    let full = crate::pathsafe::under_root(root, Path::new(raw))?;
+    let rel = full.strip_prefix(root).unwrap_or(Path::new(raw));
+    Ok(path_to_resume_string(rel))
+}
+
+fn path_to_resume_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+async fn resume_task_complete(root: &Path, record: &ResumeTask) -> bool {
+    if record.outputs.is_empty() {
+        return false;
+    }
+    for output in &record.outputs {
+        let Ok(path) = crate::pathsafe::under_root(root, Path::new(&output.out)) else {
+            return false;
+        };
+        let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+            return false;
+        };
+        if !meta.file_type().is_file() || meta.len() != output.bytes {
+            return false;
+        }
+
+        let sha1 = output.sha1.as_deref();
+        let sha256 = output.sha256.as_deref();
+        if sha1.is_some_and(|h| !valid_hex(h, 40)) || sha256.is_some_and(|h| !valid_hex(h, 64)) {
+            return false;
+        }
+        if sha1.is_none() && sha256.is_none() {
+            continue;
+        }
+
+        let digest_path = path.clone();
+        let Ok(Ok((actual_sha1, actual_sha256))) =
+            tokio::task::spawn_blocking(move || digest_file(&digest_path)).await
+        else {
+            return false;
+        };
+        if sha1.is_some_and(|expected| !expected.eq_ignore_ascii_case(&actual_sha1))
+            || sha256.is_some_and(|expected| !expected.eq_ignore_ascii_case(&actual_sha256))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn remove_recorded_outputs(root: &Path, record: &ResumeTask) {
+    for output in &record.outputs {
+        let Ok(path) = crate::pathsafe::under_root(root, Path::new(&output.out)) else {
+            continue;
+        };
+        let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            eprintln!(
+                "[!] 续跑记录对应的旧输出无法删除，可能阻止重新下载（{}）: {e}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn digest_file(path: &Path) -> std::io::Result<(String, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut sha1 = sha1::Sha1::new();
+    let mut sha256 = Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha1.update(&buf[..n]);
+        sha256.update(&buf[..n]);
+    }
+    Ok((hex::encode(sha1.finalize()), hex::encode(sha256.finalize())))
+}
+
+fn collect_outputs_or_warn(root: &Path, specs: &[OutputSpec]) -> Vec<ResumeOutput> {
+    collect_outputs(root, specs).unwrap_or_else(|e| {
+        eprintln!("[!] 任务已完成，但续跑输出记录失败（下次将重新执行该任务）: {e:#}");
+        Vec::new()
+    })
+}
+
+fn collect_tree_outputs_or_warn(root: &Path) -> Vec<ResumeOutput> {
+    collect_tree_outputs(root).unwrap_or_else(|e| {
+        eprintln!("[!] 任务已完成，但续跑输出记录失败（下次将重新执行该任务）: {e:#}");
+        Vec::new()
+    })
+}
 
 /// 执行脚本里的全部任务。
 ///
@@ -31,20 +504,54 @@ pub async fn execute(
     cfg_path: Option<&std::path::Path>,
     summary_cfg: &SummaryConfig,
 ) -> Result<()> {
-    if summary_cfg.enabled {
+    execute_with_options(
+        tasks,
+        RunOptions {
+            parallel,
+            continue_on_error,
+            opts,
+            src_cfg,
+            cfg_path,
+            summary_cfg,
+            resume: ResumeMode::Off,
+            resume_path: None,
+        },
+    )
+    .await
+}
+
+/// 带任务级续跑参数的执行入口。CLI 走这里；旧 [`execute`] 保持原签名与
+/// “不读不写续跑记录”的语义，方便现有前端平滑迁移。
+pub async fn execute_with_options(
+    tasks: &[config::TaskSpec],
+    options: RunOptions<'_>,
+) -> Result<()> {
+    if options.summary_cfg.enabled {
         summary::begin_run();
     }
     let started = std::time::Instant::now();
-    let result = execute_inner(tasks, parallel, continue_on_error, opts, src_cfg, cfg_path).await;
+    let resume_store = if options.resume == ResumeMode::Auto {
+        options.resume_path.map(|path| {
+            let active = tasks
+                .iter()
+                .enumerate()
+                .map(|(index, task)| task_identity(index, task))
+                .collect();
+            Arc::new(Mutex::new(ResumeStore::load(path, active)))
+        })
+    } else {
+        None
+    };
+    let result = execute_inner(tasks, &options, resume_store).await;
     let total_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
     // 失败也要写：ok=false + error_class 才是"事后能回答哪类错误多"的前提。
     // 写失败只警告，绝不覆盖原始结果 —— 摘要不是下载正确性的一部分。
-    if summary_cfg.enabled {
-        let aliases = summary::SourceAliases::from_settings(src_cfg);
+    if options.summary_cfg.enabled {
+        let aliases = summary::SourceAliases::from_settings(options.src_cfg);
         let run_summary =
             summary::finish_run(total_ms, result.is_ok(), result.as_ref().err(), &aliases);
-        if let Err(e) = summary_cfg.write(&run_summary) {
+        if let Err(e) = options.summary_cfg.write(&run_summary) {
             eprintln!("[!] 运行摘要写入失败（不影响下载结果）: {e}");
         }
     }
@@ -53,35 +560,79 @@ pub async fn execute(
 
 async fn execute_inner(
     tasks: &[config::TaskSpec],
-    parallel: bool,
-    continue_on_error: bool,
-    opts: &DownloadOpts,
-    src_cfg: &SourceSettings,
-    cfg_path: Option<&std::path::Path>,
+    options: &RunOptions<'_>,
+    resume_store: Option<Arc<Mutex<ResumeStore>>>,
 ) -> Result<()> {
     let total = tasks.len();
     // (第几个任务, 错误)；只在 continue_on_error 时收集
     let mut failed: Vec<(usize, String)> = Vec::new();
 
-    if parallel {
+    let records = match &resume_store {
+        Some(store) => Some(store.lock().await.data.tasks.clone()),
+        None => None,
+    };
+    let mut skipped = 0usize;
+    let mut pending: Vec<(usize, &config::TaskSpec, String)> = Vec::with_capacity(total);
+    for (index, task) in tasks.iter().enumerate() {
+        let identity = task_identity(index, task);
+        let root = Path::new(task_dir(task));
+        let complete = if let Some(record) = records.as_ref().and_then(|r| r.get(&identity)) {
+            let complete = resume_task_complete(root, record).await;
+            if !complete {
+                // 下载引擎自身会在“文件已存在且没有 sha1”时当作缓存命中。
+                // 任务级记录已经证明这个输出坏了，必须先删掉旧产物，否则
+                // 重跑会在下载层被错误地当成成功。
+                remove_recorded_outputs(root, record).await;
+            }
+            complete
+        } else {
+            false
+        };
+        if complete {
+            skipped = skipped.saturating_add(1);
+        } else {
+            pending.push((index, task, identity));
+        }
+    }
+    if skipped > 0 {
+        println!("[+] 跳过 {skipped} 个已完成任务（任务级续跑）");
+    }
+
+    if options.parallel && !pending.is_empty() {
         // 并行时把总并发均分，避免 N × concurrency 条连接炸掉
-        let per = opts.split_for(total);
+        let per = options.opts.split_for(pending.len());
         println!(
             "[*] 并行模式：{total} 个任务，每任务并发 {}（总并发 {}）",
-            per.concurrency, opts.concurrency
+            per.concurrency, options.opts.concurrency
         );
-        let futs: Vec<_> = tasks
-            .iter()
-            .enumerate()
-            .map(|(i, task)| {
+        let futs: Vec<_> = pending
+            .into_iter()
+            .map(|(index, task, identity)| {
                 let per = per.clone();
-                async move { (i + 1, run_one_task(task, &per, src_cfg, cfg_path).await) }
+                let resume_store = resume_store.clone();
+                async move {
+                    let result = run_one_task(
+                        task,
+                        &per,
+                        options.src_cfg,
+                        options.cfg_path,
+                        resume_store.is_some(),
+                    )
+                    .await;
+                    if let (Ok(outputs), Some(store)) = (&result, resume_store) {
+                        store
+                            .lock()
+                            .await
+                            .record_completed(identity, outputs.clone());
+                    }
+                    (index + 1, result)
+                }
             })
             .collect();
         for (idx, r) in futures::future::join_all(futs).await {
             if let Err(e) = r {
                 summary::note_error(&e);
-                if !continue_on_error {
+                if !options.continue_on_error {
                     return Err(e);
                 }
                 eprintln!("[!] 第 {idx} 个任务失败（continue_on_error 已跳过）: {e:#}");
@@ -89,17 +640,31 @@ async fn execute_inner(
             }
         }
     } else {
-        for (i, task) in tasks.iter().enumerate() {
-            if let Err(e) = run_one_task(task, opts, src_cfg, cfg_path).await {
+        for (index, task, identity) in pending {
+            let result = run_one_task(
+                task,
+                options.opts,
+                options.src_cfg,
+                options.cfg_path,
+                resume_store.is_some(),
+            )
+            .await;
+            if let (Ok(outputs), Some(store)) = (&result, &resume_store) {
+                store
+                    .lock()
+                    .await
+                    .record_completed(identity, outputs.clone());
+            }
+            if let Err(e) = result {
                 summary::note_error(&e);
-                if !continue_on_error {
+                if !options.continue_on_error {
                     return Err(e);
                 }
                 eprintln!(
                     "[!] 第 {} 个任务失败（continue_on_error 已跳过）: {e:#}",
-                    i + 1
+                    index + 1
                 );
-                failed.push((i + 1, format!("{e:#}")));
+                failed.push((index + 1, format!("{e:#}")));
             }
         }
     }
@@ -121,14 +686,15 @@ async fn run_one_task(
     opts: &DownloadOpts,
     src_cfg: &SourceSettings,
     cfg_path: Option<&std::path::Path>,
-) -> Result<()> {
+    collect_resume_outputs: bool,
+) -> Result<Vec<ResumeOutput>> {
     // **按需解析**：generic 任务（url / urls_file）不需要任何源，
     // 没有配置的机器上它们必须照常能跑（issue #15 的验收之一）
     let need_src = || Sources::resolve(src_cfg, cfg_path);
     // 逐任务覆盖：只影响这一个任务（优先级 CLI > 逐任务 > 脚本全局 > 用户配置 > 默认）
     let tuned = apply_tune(opts, &task.tune())?;
     let opts = &tuned;
-    match task {
+    let outputs = match task {
         config::TaskSpec::Mc {
             version,
             dir,
@@ -139,6 +705,7 @@ async fn run_one_task(
             let src = need_src()?;
             let root = Path::new(dir);
             vanilla::install(version, root, opts, &src).await?;
+            let mut loader_id = None;
 
             // 加载器：复用 fabric.rs，不在这里重写安装逻辑
             if let Some(spec) = loader.as_deref() {
@@ -175,8 +742,34 @@ async fn run_one_task(
                         "未知的 loader: \"{other}\"（支持：fabric / forge / neoforge）"
                     ),
                 };
+                loader_id = Some(id.clone());
                 println!("[+] 加载器装好 -> versions/{id}/");
                 println!("[i] 用启动器选 {id} 即可（本工具只保证目录结构，未验证能否启动）");
+            }
+
+            let mut specs = vec![
+                OutputSpec {
+                    out: format!("versions/{version}/{version}.json"),
+                    sha1: None,
+                    sha256: None,
+                },
+                OutputSpec {
+                    out: format!("versions/{version}/{version}.jar"),
+                    sha1: None,
+                    sha256: None,
+                },
+            ];
+            if let Some(id) = loader_id {
+                specs.push(OutputSpec {
+                    out: format!("versions/{id}/{id}.json"),
+                    sha1: None,
+                    sha256: None,
+                });
+            }
+            if collect_resume_outputs {
+                collect_outputs_or_warn(root, &specs)
+            } else {
+                Vec::new()
             }
         }
         config::TaskSpec::Generic {
@@ -222,6 +815,19 @@ async fn run_one_task(
                     .collect();
                 // 批量独立文件：一个挂了不该拖累其余
                 download::run(&jobs, root, &download::batch_opts(opts)).await?;
+                if collect_resume_outputs {
+                    let specs: Vec<OutputSpec> = jobs
+                        .iter()
+                        .map(|job| OutputSpec {
+                            out: job.path.clone(),
+                            sha1: job.sha1.clone(),
+                            sha256: job.sha256.clone(),
+                        })
+                        .collect();
+                    collect_outputs_or_warn(root, &specs)
+                } else {
+                    Vec::new()
+                }
             } else {
                 let url = url.as_ref().expect("校验已保证 url 或 urls_file 有一个");
                 println!("[generic] {url}");
@@ -246,16 +852,32 @@ async fn run_one_task(
                         "[!] 这个 URL 推不出文件名，落地名回落为 out.bin —— 要指定名字请给任务加 name"
                     );
                 }
-                download::run(&[job], root, opts).await?;
+                let spec = OutputSpec {
+                    out: job.path.clone(),
+                    sha1: job.sha1.clone(),
+                    sha256: job.sha256.clone(),
+                };
+                download::run(std::slice::from_ref(&job), root, opts).await?;
+                if collect_resume_outputs {
+                    collect_outputs_or_warn(root, &[spec])
+                } else {
+                    Vec::new()
+                }
             }
         }
         config::TaskSpec::Pack { file, dir, .. } => {
             let src = need_src()?;
             println!("[pack] {file} -> {dir}");
-            pack::install(Path::new(file), Path::new(dir), opts, &src).await?;
+            let root = Path::new(dir);
+            pack::install(Path::new(file), root, opts, &src).await?;
+            if collect_resume_outputs {
+                collect_tree_outputs_or_warn(root)
+            } else {
+                Vec::new()
+            }
         }
-    }
-    Ok(())
+    };
+    Ok(outputs)
 }
 
 /// 把逐任务覆盖叠到全局参数上。`max_speed` 在启动期解析，非法写法直接报错（不静默当"不限速"）。
@@ -353,6 +975,270 @@ mod summary_tests {
         assert!(!text.contains("http://"), "URL 泄漏: {text}");
         assert!(!text.contains(r"C:\"), "绝对路径泄漏: {text}");
         assert!(!text.contains("alice"), "用户名泄漏: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::config::TaskSpec;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-resume-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn generic_task(dir: &Path, url: &str) -> TaskSpec {
+        TaskSpec::Generic {
+            url: Some(url.to_string()),
+            urls_file: None,
+            dir: dir.display().to_string(),
+            name: Some("a.bin".to_string()),
+            size: Some(3),
+            mirrors: Vec::new(),
+            retries: None,
+            timeout_secs: None,
+            max_speed: None,
+        }
+    }
+
+    fn fast_opts() -> DownloadOpts {
+        DownloadOpts {
+            retries: 0,
+            timeout_secs: 1,
+            ..DownloadOpts::default()
+        }
+    }
+
+    fn write_record(path: &Path, identity: String, output: ResumeOutput) {
+        let mut record = ResumeFile::default();
+        record.tasks.insert(
+            identity,
+            ResumeTask {
+                outputs: vec![output],
+            },
+        );
+        atomic_write(path, &serde_json::to_vec_pretty(&record).unwrap()).expect("write record");
+    }
+
+    async fn run_with_resume(
+        task: &TaskSpec,
+        resume_path: &Path,
+        resume: ResumeMode,
+    ) -> Result<()> {
+        let opts = fast_opts();
+        let src = SourceSettings::default();
+        let summary = SummaryConfig::disabled_at(resume_path.with_extension("summary.json"));
+        execute_with_options(
+            std::slice::from_ref(task),
+            RunOptions {
+                parallel: false,
+                continue_on_error: false,
+                opts: &opts,
+                src_cfg: &src,
+                cfg_path: None,
+                summary_cfg: &summary,
+                resume,
+                resume_path: Some(resume_path),
+            },
+        )
+        .await
+    }
+
+    #[test]
+    fn resume_path_is_appended_to_script_name() {
+        assert_eq!(
+            resume_path_for_script(Path::new("jobs.toml")),
+            PathBuf::from("jobs.toml.resume.json")
+        );
+        assert_eq!(
+            resume_path_for_script(Path::new("cfg/jobs.toml")),
+            PathBuf::from("cfg/jobs.toml.resume.json")
+        );
+    }
+
+    #[test]
+    fn task_identity_tracks_order_and_content() {
+        let dir = temp_dir("identity");
+        let a = generic_task(&dir, "https://example.invalid/a.bin");
+        let b = generic_task(&dir, "https://example.invalid/b.bin");
+        assert_eq!(task_identity(0, &a), task_identity(0, &a.clone()));
+        assert_ne!(task_identity(0, &a), task_identity(1, &a));
+        assert_ne!(task_identity(0, &a), task_identity(0, &b));
+        let other_dir = temp_dir("identity-other");
+        assert_ne!(
+            task_identity(0, &a),
+            task_identity(
+                0,
+                &generic_task(&other_dir, "https://example.invalid/a.bin")
+            )
+        );
+        let _ = std::fs::remove_dir_all(&other_dir);
+        assert_eq!(task_identity(0, &a).len(), RESUME_ID_HEX_LEN);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn matching_record_skips_without_network() {
+        let dir = temp_dir("skip");
+        let task = generic_task(&dir, "http://127.0.0.1:9/a.bin");
+        std::fs::write(dir.join("a.bin"), b"abc").unwrap();
+        let resume_path = dir.join("jobs.toml.resume.json");
+        write_record(
+            &resume_path,
+            task_identity(0, &task),
+            ResumeOutput {
+                out: "a.bin".to_string(),
+                bytes: 3,
+                sha1: None,
+                sha256: None,
+            },
+        );
+
+        let result = run_with_resume(&task, &resume_path, ResumeMode::Auto).await;
+        assert!(
+            result.is_ok(),
+            "命中续跑记录时不该访问不可达 URL: {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resized_output_is_removed_before_rewrite() {
+        let dir = temp_dir("resized");
+        let task = generic_task(&dir, "http://127.0.0.1:9/a.bin");
+        std::fs::write(dir.join("a.bin"), b"wrong-size").unwrap();
+        let resume_path = dir.join("jobs.toml.resume.json");
+        write_record(
+            &resume_path,
+            task_identity(0, &task),
+            ResumeOutput {
+                out: "a.bin".to_string(),
+                bytes: 3,
+                sha1: None,
+                sha256: None,
+            },
+        );
+
+        let result = run_with_resume(&task, &resume_path, ResumeMode::Auto).await;
+        assert!(result.is_err(), "坏输出必须触发执行，而不是继续跳过");
+        assert!(!dir.join("a.bin").exists(), "坏输出应被删掉后重新下载");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn checksum_mismatch_does_not_skip() {
+        let dir = temp_dir("checksum");
+        std::fs::write(dir.join("a.bin"), b"abc").unwrap();
+        let record = ResumeTask {
+            outputs: vec![ResumeOutput {
+                out: "a.bin".to_string(),
+                bytes: 3,
+                sha1: None,
+                sha256: Some("00".repeat(32)),
+            }],
+        };
+        assert!(!resume_task_complete(&dir, &record).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn matching_checksum_allows_skip() {
+        let dir = temp_dir("checksum-match");
+        std::fs::write(dir.join("a.bin"), b"abc").unwrap();
+        let record = ResumeTask {
+            outputs: vec![ResumeOutput {
+                out: "a.bin".to_string(),
+                bytes: 3,
+                sha1: None,
+                sha256: Some(
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string(),
+                ),
+            }],
+        };
+        assert!(resume_task_complete(&dir, &record).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_empty_record_is_rejected() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("jobs.toml.resume.json");
+        for raw in [b"".as_slice(), b"{".as_slice()] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(load_resume_file(&path).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_keeps_previous_record_before_rename() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("jobs.toml.resume.json");
+        std::fs::write(&path, b"old-complete-json").unwrap();
+        let result = atomic_write_with_hook(&path, b"new-complete-json", |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "simulated kill before rename",
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old-complete-json");
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")),
+            "中断后不能留下临时文件"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_off_does_not_touch_record() {
+        let dir = temp_dir("off");
+        let task = generic_task(&dir, "http://127.0.0.1:9/a.bin");
+        let resume_path = dir.join("jobs.toml.resume.json");
+        std::fs::write(&resume_path, b"broken-and-must-stay").unwrap();
+        let result = run_with_resume(&task, &resume_path, ResumeMode::Off).await;
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(&resume_path).unwrap(),
+            b"broken-and-must-stay"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialized_record_has_no_url_or_absolute_path() {
+        let dir = temp_dir("privacy");
+        let task = generic_task(&dir, "https://example.invalid/private/file.bin");
+        let mut record = ResumeFile::default();
+        record.tasks.insert(
+            task_identity(0, &task),
+            ResumeTask {
+                outputs: vec![ResumeOutput {
+                    out: "file.bin".to_string(),
+                    bytes: 3,
+                    sha1: None,
+                    sha256: None,
+                }],
+            },
+        );
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("https://"));
+        assert!(!json.contains("example.invalid"));
+        assert!(!json.contains(&dir.display().to_string()));
+        assert!(json.contains("\"out\":\"file.bin\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
