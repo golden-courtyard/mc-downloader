@@ -12,6 +12,12 @@ pub struct Ver {
     pub url: String,
     #[serde(rename = "type")]
     pub kind: String,
+    /// `version_manifest.json` 给的版本 JSON SHA1。
+    ///
+    /// `#[serde(default)]` 是向后兼容的硬要求：旧清单/第三方面板镜像可能没有这一项，
+    /// 缺失时必须照旧可用，不能因为"没哈希"就拒绝整个版本。
+    #[serde(default)]
+    pub sha1: Option<String>,
 }
 
 /// `url` 是用户配的版本清单地址（`[source].metadata`）。**没有默认值**（issue #15）。
@@ -37,4 +43,34 @@ pub fn find<'a>(m: &'a Manifest, id: &str) -> Result<&'a Ver> {
         .map(|v| v.id.as_str())
         .collect();
     bail!("找不到版本 {}。最近的正式版: {}", id, hint.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Manifest;
+
+    #[test]
+    fn version_sha1_is_preserved_when_present() {
+        let m: Manifest = serde_json::from_str(
+            r#"{"versions":[{"id":"1.20.1","url":"https://example.invalid/1.20.1.json","type":"release","sha1":"0123456789abcdef0123456789abcdef01234567"}]}"#,
+        )
+        .expect("解析 manifest");
+
+        assert_eq!(
+            m.versions[0].sha1.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+    }
+
+    /// 旧清单没有 `sha1` 时必须照旧解析成功：缺哈希是"少一层保证"，不是"版本不可用"。
+    #[test]
+    fn missing_version_sha1_stays_backward_compatible() {
+        let m: Manifest = serde_json::from_str(
+            r#"{"versions":[{"id":"1.20.1","url":"https://example.invalid/1.20.1.json","type":"release"}]}"#,
+        )
+        .expect("缺 sha1 的 manifest 仍应解析");
+
+        assert!(m.versions[0].sha1.is_none());
+        assert_eq!(m.versions[0].id, "1.20.1");
+    }
 }
