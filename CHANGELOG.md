@@ -6,6 +6,15 @@
 
 （下一次发布前的新增改动记在这里；发布时整体改标题为 `[x.y.z] - YYYY-MM-DD`，内容不洗。）
 
+## [0.7.0-rc.2] - 2026-12-11
+
+### 修复
+
+- CI 在 ubuntu 上红：`classify_disk` 只在 Windows 的盘型探测路径被调用，
+  Linux 的 lib target 判成 `dead_code`，被 `clippy -D warnings` 拒绝。
+  改为 `cfg_attr(not(windows), allow(dead_code))`——单测仍在两端执行，
+  不因此把函数裁掉。功能无变化。
+
 ## [0.7.0-rc.1] - 2026-12-11
 
 `0.6.0` 之后的一批**只加可选能力**的改动，契约按版本政策进入冻结：rc 段只接受修复。
