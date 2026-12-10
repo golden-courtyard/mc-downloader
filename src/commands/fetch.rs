@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 
 use crate::commands::Ctx;
-use mc_downloader::version::{Hashes, SizeHint};
-use mc_downloader::{download, url_list};
+use crate::version::{Hashes, SizeHint};
+use crate::{download, url_list};
 
 /// 下载单个 URL。
 ///
@@ -36,6 +36,7 @@ pub struct FetchArgs {
     pub no_content_disposition: bool,
 }
 
+/// 参数语义由 CLI 决定；这是给前端复用编排的入口。
 pub async fn run(a: FetchArgs, ctx: &Ctx) -> Result<()> {
     let FetchArgs {
         url,
@@ -74,7 +75,7 @@ pub async fn run(a: FetchArgs, ctx: &Ctx) -> Result<()> {
                         .headers()
                         .get(reqwest::header::CONTENT_DISPOSITION)
                         .and_then(|v| v.to_str().ok())
-                        .and_then(mc_downloader::httpname::filename_from_content_disposition);
+                        .and_then(crate::httpname::filename_from_content_disposition);
                 }
             }
             // HEAD 不支持（405/501）或网络抖动都不该让下载失败：继续走 GET。
@@ -170,10 +171,10 @@ async fn remove_ignoring_missing(path: &std::path::Path) -> Result<()> {
 
 /// 把「名字」变成一个**校验过**的落点。
 ///
-/// 单独提出来是为了：① 调用点必须在 `--force` 的删除**之前**用它；② 它能被单测覆盖
-/// （`commands` 住在 bin target 里，集成测试摸不到）。
+/// 单独提出来是为了：① 调用点必须在 `--force` 的删除**之前**用它；
+/// ② 私有函数仍能被单测直接覆盖（集成测试只从公开的 `run` 入口走）。
 fn resolve_dst(dir: &std::path::Path, name: &str) -> Result<PathBuf> {
-    mc_downloader::pathsafe::under_root(dir, std::path::Path::new(name))
+    crate::pathsafe::under_root(dir, std::path::Path::new(name))
         .with_context(|| format!("落地路径不安全，拒绝下载: {name}"))
 }
 

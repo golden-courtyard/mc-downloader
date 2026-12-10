@@ -1,7 +1,6 @@
-mod commands;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use mc_downloader::commands::{self, Ctx};
 use mc_downloader::download::{DEFAULT_WRITE_QUEUE, DownloadOpts, WriteOrder};
 use mc_downloader::{config, pack, progress, settings, summary};
 use std::num::NonZeroUsize;
@@ -355,7 +354,7 @@ async fn main() -> Result<()> {
     }
     let net = merged.opts.proxy.as_deref().unwrap_or("直连");
     // 给拆出去的子命令用：opts 是行为、net 是文案（同一个来源，分开存）
-    let ctx = commands::Ctx {
+    let ctx = Ctx {
         opts: merged.opts.clone(),
         net: net.to_string(),
         source: loaded.settings.source.clone(),
