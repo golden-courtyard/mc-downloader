@@ -70,6 +70,10 @@ loader = "fabric"          # 或 "forge" / "neoforge"；也可写 "forge:47.4.10
 mc-downloader run a.toml
 ```
 
+`run` 默认开启任务级续跑：完成标记写到脚本旁的 `a.toml.resume.json`，
+重跑时只跳过“身份、输出大小（以及记录里可得的校验和）”全部匹配的任务。
+要完全回到不读不写记录的行为，用 `mc-downloader run a.toml --resume off`。
+
 ### 4. 装整合包
 
 ```bash
@@ -134,6 +138,7 @@ mc-downloader pack "xxx.mrpack" -d "D:/Games/.minecraft"
 | **分片写入页对齐（#5）** | 注意：**结构对 + 本机实下**：单测断言片起点与片长都是 4096 的倍数；96 MiB / `--piece-conns 7` 实下输出「8 片 · 片大小 14376960 字节」（= 3510×4096），成品与 `curl` 独立取回 **SHA1 一致**。真机 I/O 证据（改前 8 个写偏移里 7 个不对齐 → 改后 8/8 对齐）见 `docs/reports/quant-report-20261122.md` 的 E3 |
 | **慢源 half-open 回归探测** | 结构对 + 单测：`Closed / Open / HalfOpen`、单探测权、epoch 隔离旧请求、守卫 Drop 释放与 HTTP 截断响应只记一次失败均有单测；另做本机端口先关后开冒烟，日志为 `Closed -> Open -> HalfOpen -> Closed`。**尚未做真实间歇故障的长时验证**，默认阈值/冷却也待 issue #32 实测 |
 | **多源份额分配（#19）** | 完成：`--source-share auto` 在本机 3:1:1 聚合限速下为 10/3/3 片 = **62.5/18.75/18.75%**（目标 60/20/20，最大偏差 2.5 个百分点）；256 MiB 墙钟 **53.38 / 53.40s**（两次）、总吞吐 **4.80 MiB/s**（聚合上限 5.00 MiB/s 的 **95.9%**）。`off` 对照逐字复现改动前 18.75/62.5/18.75、1.60 MiB/s（32%）。证据 `scripts/quant/raw/e9b-source-share-20261211.csv`、`e9b-source-share-20261211-rep4.csv` 与 `e9b-source-share-off-20261211.csv` |
+| **任务级续跑（`run --resume auto/off`）** | 完成：本机三任务脚本杀进程后重跑，日志出现「跳过 1 个已完成任务」，被打断的 32 MiB 文件重跑完成（本次 Python 服务端不支持 Range，自动从头下载）；损坏/空 JSON 只警告并按全量执行；已记录输出改成 3 字节后重跑，坏文件被删除并从服务端恢复为 255 字节。记录原子写与隐私字段有单测；`--resume off` 不读不写记录 |
 
 > 注意：这张表**区分「结构对」和「真的能跑」**。只有标「实测」的那条是人工确认过的；
 > 其余是文件级比对 —— **结构一致不等于能启动**。
@@ -153,6 +158,7 @@ mc-downloader pack "xxx.mrpack" -d "D:/Games/.minecraft"
 | `--require-sha1` | 没有校验和的文件**拒绝下载**（默认关） |
 | `--no-content-disposition` | 不读服务器给的文件名，严格按 URL 决定落点 |
 | `--no-motw` | 不给 `.exe`/`.dll` 打 Mark-of-the-Web（Windows；默认会打） |
+| `run --resume off` | 关闭任务级续跑；不读、不写脚本旁的 `.resume.json`，用于回退/对照 |
 
 > **用于下载你有权下载的文件。** 本工具不判断使用者是否持有相应授权，这一点由使用者自行负责。
 
@@ -255,6 +261,8 @@ GitHub release :   25–92 KB/s
 - **单文件分片**：≥ 8 MB 的文件切分片、`piece_conns` 个连接并行（默认 4）
 - **断点续传**：`.part` + `.part.state` 记录哪些片段已完成，重跑只补缺口。
   **只有 `.part` 没有状态文件时从头下**（稀疏文件的空洞读出来是 0，宁可重下不拼坏文件）
+- **任务级续跑**：批量 `run` 每完成一个任务就原子更新脚本旁的 `<script>.resume.json`；
+  重跑先校验任务身份与输出，匹配才跳过。记录只含相对任务目录的输出路径，不含 URL 原文或绝对路径
 - **逐文件 SHA1 校验**：Modrinth / 原版 manifest / CurseForge 都提供哈希；
   内容被篡改一个字节会被发现并重下（用变异测试验过）
 - **多源按实测吞吐分配**：`mirrors` 给多个源，`SourcePool` 在读流过程中按字节增量更新 EWMA，

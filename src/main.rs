@@ -135,6 +135,21 @@ enum CliWriteOrder {
     Arrival,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum CliResume {
+    Auto,
+    Off,
+}
+
+impl From<CliResume> for commands::run::ResumeMode {
+    fn from(value: CliResume) -> Self {
+        match value {
+            CliResume::Auto => Self::Auto,
+            CliResume::Off => Self::Off,
+        }
+    }
+}
+
 impl From<CliWriteOrder> for WriteOrder {
     fn from(value: CliWriteOrder) -> Self {
         match value {
@@ -194,6 +209,9 @@ enum Cmd {
         /// 不写运行摘要
         #[arg(long = "no-summary")]
         no_summary: bool,
+        /// 任务级续跑（默认 auto；off 时完全不读不写脚本旁的 .resume.json）
+        #[arg(long, value_enum, default_value = "auto", value_name = "MODE")]
+        resume: CliResume,
     },
     /// 下载单个 URL 到目录（分片 + 续传 + 重试 + 限速；长度未知时自动单流）
     ///
@@ -470,6 +488,7 @@ async fn main() -> Result<()> {
             parallel,
             summary: summary_path,
             no_summary,
+            resume,
         } => {
             let summary_cfg =
                 summary::SummaryConfig::for_script(&script, summary_path.as_deref(), no_summary);
@@ -511,14 +530,21 @@ async fn main() -> Result<()> {
 
             let total = cfg.tasks.len();
             println!("[*] 脚本: {} （{} 个任务）", script.display(), total);
-            commands::run::execute(
+            let resume = commands::run::ResumeMode::from(resume);
+            let resume_path = (resume == commands::run::ResumeMode::Auto)
+                .then(|| commands::run::resume_path_for_script(&script));
+            commands::run::execute_with_options(
                 &cfg.tasks,
-                parallel,
-                cfg.continue_on_error.unwrap_or(false),
-                &opts,
-                &ctx.source,
-                ctx.config_path.as_deref(),
-                &summary_cfg,
+                commands::run::RunOptions {
+                    parallel,
+                    continue_on_error: cfg.continue_on_error.unwrap_or(false),
+                    opts: &opts,
+                    src_cfg: &ctx.source,
+                    cfg_path: ctx.config_path.as_deref(),
+                    summary_cfg: &summary_cfg,
+                    resume,
+                    resume_path: resume_path.as_deref(),
+                },
             )
             .await?;
         }
