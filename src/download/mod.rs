@@ -101,6 +101,15 @@ pub struct DownloadOpts {
     /// 打开后，"清单里没给校验和"就**拒绝下载** —— 用在你不信任清单本身、
     /// 或想让"完整性有保证"成为硬前提的场合。`fetch` 默认没有 sha1，所以它一定会被拒。
     pub require_sha1: bool,
+    /// 源连续失败多少次后熔断（进入 `Open`）。
+    ///
+    /// 默认 1；`SourcePool` 会把 0 夹到 1。阈值只作用于**同一个源**的连续失败，
+    /// 任意一次成功（Closed 时）都会清零。
+    pub source_probe_threshold: u32,
+    /// 源首次熔断的基础冷却秒数（默认 2）。
+    ///
+    /// 探测失败后按 2 倍指数退避（2s -> 4s -> 8s ...），封顶 60s。
+    pub source_cooldown_secs: u64,
 }
 
 impl Default for DownloadOpts {
@@ -119,6 +128,8 @@ impl Default for DownloadOpts {
             motw: true,
             if_range: false,
             require_sha1: false,
+            source_probe_threshold: crate::source::DEFAULT_PROBE_THRESHOLD,
+            source_cooldown_secs: crate::source::DEFAULT_COOLDOWN_SECS,
         }
     }
 }
@@ -463,6 +474,8 @@ mod tests {
         assert!(!o.adaptive);
         assert_eq!(o.write_order, WriteOrder::Auto);
         assert_eq!(o.write_queue, DEFAULT_WRITE_QUEUE);
+        assert_eq!(o.source_probe_threshold, 1);
+        assert_eq!(o.source_cooldown_secs, 2);
         assert!(o.proxy.is_none());
     }
 

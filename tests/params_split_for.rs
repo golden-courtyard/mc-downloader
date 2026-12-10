@@ -97,6 +97,8 @@ fn split_for_keeps_every_other_field() {
         motw: false,
         if_range: true,
         require_sha1: true,
+        source_probe_threshold: 7,
+        source_cooldown_secs: 11,
     };
     let s = src.split_for(3);
 
@@ -115,6 +117,14 @@ fn split_for_keeps_every_other_field() {
     assert_eq!(
         s.require_sha1, src.require_sha1,
         "require_sha1 也要原样带过去"
+    );
+    assert_eq!(
+        s.source_probe_threshold, src.source_probe_threshold,
+        "源熔断阈值也要原样带过去"
+    );
+    assert_eq!(
+        s.source_cooldown_secs, src.source_cooldown_secs,
+        "源冷却时长也要原样带过去"
     );
 }
 

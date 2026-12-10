@@ -617,7 +617,11 @@ pub(super) async fn one_split(
         }
         m
     };
-    let pool = Arc::new(SourcePool::new(&mirrors));
+    let pool = Arc::new(SourcePool::with_config(
+        &mirrors,
+        opts.source_probe_threshold,
+        Duration::from_secs(opts.source_cooldown_secs),
+    ));
     let mut summary_pool = crate::summary::watch_pool(pool.clone());
     if mirrors.len() > 1 {
         println!("[*] 多源: {} 个", mirrors.len());
