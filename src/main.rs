@@ -162,6 +162,29 @@ enum Cmd {
         #[arg(short, long, default_value = ".")]
         dir: PathBuf,
     },
+    /// 复核 MotW、SHA1/SHA256 与文件名风险（不调用杀软、不联网）
+    ///
+    /// 用法: mc-downloader verify <PATH>... [--sha1 <HEX>] [--sha256 <HEX>] [--json]
+    ///
+    /// `--sha1` / `--sha256` 的期望值对本次传入的每一个路径生效。
+    /// MotW 只报告来源标记；本命令不调用 AV，`ok` 不构成安全结论。
+    #[command(
+        after_help = "退出码：\n  0  全部通过（哈希匹配且未发现文件名风险）\n  1  发现问题（哈希不符或文件名风险）\n  2  用法错误或 IO 错误"
+    )]
+    Verify {
+        /// 要复核的文件（可多个）
+        #[arg(required = true, num_args = 1.., value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// 期望的 SHA1（40 位十六进制；对所有 PATH 生效）
+        #[arg(long, value_name = "HEX")]
+        sha1: Option<String>,
+        /// 期望的 SHA256（64 位十六进制；对所有 PATH 生效）
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
+        /// 输出稳定 JSON（每文件含 path / motw / hash / name_risks / ok）
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// 探测单个 URL：读 `secs` 秒，返回读到的字节数。
@@ -169,7 +192,28 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+
+    // verify 只读本地文件，不依赖网络与配置；在配置加载前分派，
+    // 这样一份坏配置不会挡住完整性复核，也不会改变其它子命令的路径。
+    match args.cmd.take() {
+        Some(Cmd::Verify {
+            paths,
+            sha1,
+            sha256,
+            json,
+        }) => {
+            let verify_args = mc_downloader::verify::VerifyArgs {
+                paths,
+                sha1,
+                sha256,
+                json,
+            };
+            std::process::exit(mc_downloader::verify::run(&verify_args));
+        }
+        // 非 verify 子命令原样放回，后续配置加载与分派逻辑保持原行为。
+        other => args.cmd = other,
+    }
 
     // CLI 显式给 > 脚本（仅 run）> 用户配置 > 内置默认
     let dflt = DownloadOpts::default();
@@ -338,6 +382,9 @@ async fn main() -> Result<()> {
         }
         Cmd::Pack { file, dir } => {
             commands::pack::run(file, dir, &ctx).await?;
+        }
+        Cmd::Verify { .. } => {
+            anyhow::bail!("内部错误：verify 未在配置加载前分派");
         }
     }
     Ok(())

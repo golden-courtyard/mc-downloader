@@ -21,4 +21,5 @@ pub mod settings;
 pub mod source;
 pub mod url_list;
 pub mod vanilla;
+pub mod verify;
 pub mod version;
