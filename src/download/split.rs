@@ -389,6 +389,10 @@ fn remember_disk_kind(key: &str, kind: DiskKind) {
 ///
 /// USB 外置盘在 Windows 上常把 MediaType 报成 `Unspecified`；这里把未知的 USB
 /// 盘按机械盘处理（更慢但更安全的顺序写）。NVMe 明确按 SSD。
+///
+/// Linux 上没有调用者（盘型探测只在 Windows 有意义），但单测在两端都跑；
+/// 不加下面这行，CI 的 `clippy -D warnings` 会把它判成 dead_code（2026-12-11 红过一次）。
+#[cfg_attr(not(windows), allow(dead_code))]
 fn classify_disk(bus: &str, media: &str) -> Option<DiskKind> {
     let media = media.trim().to_ascii_lowercase();
     if media.contains("ssd") {
