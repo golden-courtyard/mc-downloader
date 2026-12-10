@@ -15,6 +15,7 @@ use super::{
 };
 
 pub async fn run(jobs: &[Job], root: &Path, opts: &DownloadOpts) -> Result<()> {
+    let _summary_timer = crate::summary::TransferTimer::start();
     let client = client(opts)?;
 
     let total_bytes: u64 = jobs.iter().filter_map(|j| j.size.bytes()).sum();
@@ -111,6 +112,7 @@ async fn one_with_retry(
                     return Err(e.context(format!("{} 重试 {} 次仍失败", job.path, opts.retries)));
                 }
                 tokio::time::sleep(backoff_delay(attempt, backoff_seed(0))).await;
+                crate::summary::record_retry();
                 attempt += 1;
             }
         }
@@ -176,6 +178,22 @@ pub(super) async fn one_stream(
     pg: &Arc<Progress>,
     stall_secs: u64,
 ) -> Result<()> {
+    let result = one_stream_inner(client, job, dst, pg, stall_secs).await;
+    if result.is_err() {
+        crate::summary::record_source_failure(&job.url);
+    }
+    result
+}
+
+async fn one_stream_inner(
+    client: &reqwest::Client,
+    job: &Job,
+    dst: &Path,
+    pg: &Arc<Progress>,
+    stall_secs: u64,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut transferred = 0u64;
     let resp = client.get(&job.url).send().await?.error_for_status()?;
     reject_unrequested_encoding(&resp)?;
 
@@ -191,6 +209,7 @@ pub(super) async fn one_stream(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.with_context(|| format!("读取响应流失败: {}", job.url))?;
         stall.note(chunk.len() as u64)?;
+        transferred = transferred.saturating_add(chunk.len() as u64);
         hasher.update(&chunk);
         // 限速点：**真实下载的字节**才扣令牌（续传补记进度不走这里）
         pg.add_throttled(chunk.len() as u64).await;
@@ -210,5 +229,6 @@ pub(super) async fn one_stream(
     tokio::fs::rename(&tmp, dst)
         .await
         .with_context(|| format!("落盘失败: {}", dst.display()))?;
+    crate::summary::record_stream_success(&job.url, transferred, started.elapsed().as_secs_f64());
     Ok(())
 }

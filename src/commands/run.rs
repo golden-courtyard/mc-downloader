@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use mc_downloader::config::Tune;
 use mc_downloader::download::DownloadOpts;
 use mc_downloader::settings::{SourceSettings, Sources};
+use mc_downloader::summary::{self, SummaryConfig};
 use mc_downloader::version::SizeHint;
 use mc_downloader::{config, download, fabric, forge, neoforge, pack, url_list, vanilla, version};
 
@@ -21,6 +22,35 @@ use mc_downloader::{config, download, fabric, forge, neoforge, pack, url_list, v
 /// `continue_on_error` 是**脚本级**开关（`continue_on_error = true`）：某个任务失败时是否继续。
 /// 为 true 时末尾汇总失败任务并以非零退出 —— 绝不"跳过失败还报成功"。
 pub async fn execute(
+    tasks: &[config::TaskSpec],
+    parallel: bool,
+    continue_on_error: bool,
+    opts: &DownloadOpts,
+    src_cfg: &SourceSettings,
+    cfg_path: Option<&std::path::Path>,
+    summary_cfg: &SummaryConfig,
+) -> Result<()> {
+    if summary_cfg.enabled {
+        summary::begin_run();
+    }
+    let started = std::time::Instant::now();
+    let result = execute_inner(tasks, parallel, continue_on_error, opts, src_cfg, cfg_path).await;
+    let total_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+    // 失败也要写：ok=false + error_class 才是"事后能回答哪类错误多"的前提。
+    // 写失败只警告，绝不覆盖原始结果 —— 摘要不是下载正确性的一部分。
+    if summary_cfg.enabled {
+        let aliases = summary::SourceAliases::from_settings(src_cfg);
+        let run_summary =
+            summary::finish_run(total_ms, result.is_ok(), result.as_ref().err(), &aliases);
+        if let Err(e) = summary_cfg.write(&run_summary) {
+            eprintln!("[!] 运行摘要写入失败（不影响下载结果）: {e}");
+        }
+    }
+    result
+}
+
+async fn execute_inner(
     tasks: &[config::TaskSpec],
     parallel: bool,
     continue_on_error: bool,
@@ -49,6 +79,7 @@ pub async fn execute(
             .collect();
         for (idx, r) in futures::future::join_all(futs).await {
             if let Err(e) = r {
+                summary::note_error(&e);
                 if !continue_on_error {
                     return Err(e);
                 }
@@ -59,6 +90,7 @@ pub async fn execute(
     } else {
         for (i, task) in tasks.iter().enumerate() {
             if let Err(e) = run_one_task(task, opts, src_cfg, cfg_path).await {
+                summary::note_error(&e);
                 if !continue_on_error {
                     return Err(e);
                 }
@@ -240,4 +272,86 @@ fn apply_tune(base: &DownloadOpts, t: &Tune<'_>) -> Result<DownloadOpts> {
         })?);
     }
     Ok(o)
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use mc_downloader::config::TaskSpec;
+    use mc_downloader::summary::RunSummary;
+
+    static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-run-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn failing_task(dir: &std::path::Path) -> TaskSpec {
+        TaskSpec::Mc {
+            version: "1.0".to_string(),
+            dir: dir.join("mc").display().to_string(),
+            loader: None,
+            retries: Some(0),
+            timeout_secs: Some(1),
+            max_speed: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn no_summary_does_not_write_file() {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = temp_dir("no-summary");
+        let path = dir.join(".mc-run-summary.json");
+        let cfg = SummaryConfig::disabled_at(path.clone());
+        let opts = DownloadOpts {
+            retries: 0,
+            timeout_secs: 1,
+            ..DownloadOpts::default()
+        };
+        let src = SourceSettings::default();
+        let result = execute(&[failing_task(&dir)], false, false, &opts, &src, None, &cfg).await;
+        assert!(result.is_err(), "无源任务必须失败");
+        assert!(!path.exists(), "--no-summary 不应创建文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failure_run_writes_sanitized_summary() {
+        let _guard = TEST_LOCK.lock().await;
+        let dir = temp_dir("failure-summary");
+        let path = dir.join(".mc-run-summary.json");
+        let cfg = SummaryConfig::enabled_at(path.clone());
+        let opts = DownloadOpts {
+            retries: 0,
+            timeout_secs: 1,
+            ..DownloadOpts::default()
+        };
+        let src = SourceSettings {
+            metadata: Some("http://mirror.invalid/meta".to_string()),
+            assets: Some(r"C:\Temp\alice\assets".to_string()),
+            ..SourceSettings::default()
+        };
+        let result = execute(&[failing_task(&dir)], false, false, &opts, &src, None, &cfg).await;
+        assert!(result.is_err(), "无完整源配置必须失败");
+        let text = std::fs::read_to_string(&path).expect("失败运行也必须写摘要");
+        let parsed: RunSummary = serde_json::from_str(&text).expect("摘要是合法 JSON");
+        assert!(!parsed.ok, "失败运行 ok 必须是 false");
+        assert!(
+            parsed.error_class.as_deref().is_some_and(|c| !c.is_empty()),
+            "失败运行 error_class 不能为空: {text}"
+        );
+        assert!(!text.contains("http://"), "URL 泄漏: {text}");
+        assert!(!text.contains(r"C:\"), "绝对路径泄漏: {text}");
+        assert!(!text.contains("alice"), "用户名泄漏: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
