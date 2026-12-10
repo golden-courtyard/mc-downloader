@@ -8,6 +8,7 @@
 //! 两处接缝：**解析层**（换格式）与**加载器层**（换加载器）。
 //! 其余三段对所有格式都一样，不要为了复用去改它们。
 
+pub mod curseforge;
 pub mod loader;
 pub mod mrpack;
 pub mod spec;
@@ -17,7 +18,6 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use crate::curseforge;
 use crate::download::DownloadOpts;
 use crate::version::{Job, SizeHint};
 use spec::PackSpec;
