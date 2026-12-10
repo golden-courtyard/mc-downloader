@@ -15,15 +15,20 @@ pub async fn install(
     let ver = crate::manifest::find(&mf, mc)?;
     println!("[*] {}  ({})", ver.id, ver.kind);
 
-    let (vj, raw) = crate::version::fetch(&client, &ver.url).await?;
+    // 先按 version_manifest.json 给的 sha1 校验版本 JSON，再去解析并展开库/资产。
+    // 哈希缺失时 fetch 会明确打印"该来源未提供哈希"，然后照旧继续（向后兼容）。
+    let (vj, raw) =
+        crate::version::fetch(&client, &ver.url, ver.sha1.as_deref(), opts.retries).await?;
 
-    // 版本 JSON 必须先落盘：PCL / 官方启动器都靠它识别版本
+    // 版本 JSON 必须先落盘：PCL / 官方启动器都靠它识别版本。
+    // 走到这里 raw 已经通过上游哈希校验（若有），不会把坏字节写到版本目录。
     let vdir = root.join("versions").join(&vj.id);
     tokio::fs::create_dir_all(&vdir).await?;
     tokio::fs::write(vdir.join(format!("{}.json", vj.id)), raw.as_bytes()).await?;
     println!("[+] 版本 JSON -> versions/{0}/{0}.json", vj.id);
 
-    let jobs = crate::version::collect(&client, &vj, &src.assets).await?;
+    // collect 内部会先下载并校验 assetIndex，再展开资产列表（见 version.rs 的顺序约束）。
+    let jobs = crate::version::collect(&client, &vj, &src.assets, opts.retries).await?;
     println!("[*] 待下载: {} 个文件", jobs.len());
 
     crate::download::run(&jobs, root, &crate::download::batch_opts(opts)).await
