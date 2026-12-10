@@ -178,10 +178,12 @@ pub(super) async fn fetch_piece(
             req = req.header(reqwest::header::IF_RANGE, validator);
         }
     }
-    let resp = req.send().await?;
+    // 连接失败 / 超时也必须落到 record_failure：`?` 直接抛出去的 reqwest 错误
+    // 之前只进了 summary，SourcePool 看不到 —— 端口关掉的坏源会永远停在 Closed。
+    let resp = req.send().await.inspect_err(|_| pool.record_failure(idx))?;
 
     // #10 第 2 项：未经请求的压缩 ⇒ 拒绝（否则写出内容错误的文件，而没 sha1 时没人能发现）
-    reject_unrequested_encoding(&resp)?;
+    reject_unrequested_encoding(&resp).inspect_err(|_| pool.record_failure(idx))?;
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         let status = resp.status();
         if status == reqwest::StatusCode::OK {
@@ -277,13 +279,16 @@ pub(super) async fn fetch_piece(
     let mut stall = StallGuard::new(stall_secs);
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        stall.note(chunk.len() as u64)?;
+        let chunk = chunk.inspect_err(|_| pool.record_failure(idx))?;
+        stall
+            .note(chunk.len() as u64)
+            .inspect_err(|_| pool.record_failure(idx))?;
         // 限速点：分片 worker 也过同一个令牌桶 ⇒ 总带宽是全局上限，不是每连接各一份
         pg.add_throttled(chunk.len() as u64).await;
         buf.extend_from_slice(&chunk);
     }
     if buf.len() != expect {
+        pool.record_failure(idx);
         anyhow::bail!(
             "分片 {} 长度不符: {} != {}",
             pj.piece_idx,
