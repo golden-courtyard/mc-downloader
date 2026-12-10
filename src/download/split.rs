@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use crate::piece::{PieceState, PieceTable};
@@ -10,11 +13,11 @@ use crate::scheduler::{PieceJob, PieceScheduler};
 use crate::source::SourcePool;
 use crate::version::Job;
 
-use super::piece::fetch_piece;
+use super::piece::{FetchedPiece, fetch_piece, write_piece_at};
 use super::transfer::one_stream;
 use super::{
-    DownloadOpts, PieceCtx, RangeUnsupported, SourcesExhausted, backoff_delay, backoff_seed,
-    part_path, sha1_file,
+    DownloadOpts, PieceCtx, RangeUnsupported, SourcesExhausted, WriteOrder, backoff_delay,
+    backoff_seed, part_path, sha1_file,
 };
 
 /// 一组后台任务，**`Drop` 时逐个 abort**。
@@ -114,6 +117,430 @@ impl Drop for GatePermit {
     }
 }
 
+/// 按片序写的协调器：同一时刻只允许一片真正落盘，其余片按 `start` 的序号等待。
+///
+/// 为什么不是普通 channel：读端只按 FIFO 收包时，若它要等第 0 片，就会把后面的片
+/// 全部收进内存；这个内存池没有上界。这里让每个 worker 拿着自己的 buffer 等轮到它，
+/// 队列满时后来的 worker 在 `write` 里等待，不再继续堆积。
+struct OrderedWriter {
+    max_waiting: usize,
+    state: StdMutex<OrderedState>,
+    /// 状态版本号。用 watch 而不是裸 Notify：subscribe 后先查状态再 await，
+    /// 即使通知发生在两步之间也不会丢唤醒。
+    changed: tokio::sync::watch::Sender<u64>,
+}
+
+#[derive(Default)]
+struct OrderedState {
+    next: usize,
+    writing: bool,
+    waiting: BTreeSet<usize>,
+    failed: Option<String>,
+}
+
+struct ActiveWrite<'a> {
+    writer: &'a OrderedWriter,
+    order: usize,
+    armed: bool,
+}
+
+impl Drop for ActiveWrite<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.writer.abort_current(self.order);
+        }
+    }
+}
+
+impl OrderedWriter {
+    fn new(max_waiting: usize) -> Self {
+        let (changed, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            max_waiting: max_waiting.max(1),
+            state: StdMutex::new(OrderedState::default()),
+            changed,
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, OrderedState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wake(&self) {
+        self.changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn fail(&self, why: impl Into<String>) {
+        let mut st = self.lock_state();
+        if st.failed.is_none() {
+            st.failed = Some(why.into());
+        }
+        drop(st);
+        self.wake();
+    }
+
+    fn finish(&self, order: usize, result: &Result<()>) {
+        let mut st = self.lock_state();
+        st.writing = false;
+        st.waiting.remove(&order);
+        if st.next == order {
+            st.next = st.next.saturating_add(1);
+        }
+        if let Err(e) = result
+            && st.failed.is_none()
+        {
+            st.failed = Some(format!("{e:#}"));
+        }
+        drop(st);
+        self.wake();
+    }
+
+    fn abort_current(&self, order: usize) {
+        let mut st = self.lock_state();
+        if st.writing && st.next == order {
+            st.writing = false;
+            st.next = st.next.saturating_add(1);
+        }
+        if st.failed.is_none() {
+            st.failed = Some("按片序写任务被中断".to_string());
+        }
+        drop(st);
+        self.wake();
+    }
+
+    async fn write<F, Fut>(&self, order: usize, write: F) -> Result<()>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        loop {
+            let mut changed = self.changed.subscribe();
+            let is_turn = {
+                let mut st = self.lock_state();
+                if let Some(why) = &st.failed {
+                    return Err(anyhow::anyhow!("按片序写已停止: {why}"));
+                }
+                if !st.writing && st.next == order {
+                    st.writing = true;
+                    true
+                } else {
+                    if st.waiting.len() < self.max_waiting {
+                        st.waiting.insert(order);
+                    }
+                    false
+                }
+            };
+            if is_turn {
+                let mut guard = ActiveWrite {
+                    writer: self,
+                    order,
+                    armed: true,
+                };
+                let result = write().await;
+                self.finish(order, &result);
+                guard.armed = false;
+                return result;
+            }
+            let _ = changed.changed().await;
+        }
+    }
+
+    #[cfg(test)]
+    async fn waiting_len(&self) -> usize {
+        self.lock_state().waiting.len()
+    }
+}
+
+/// 写阶段：`sorted` 走单写者协调器；`arrival` 保持旧行为，worker 下载完就直接写。
+///
+/// `arrival` 没有额外写队列：worker 数本身就是内存上界，立即写不会产生
+/// 「已完成但无限堆积」的问题。把这条路径改成限并发写，会让 SSD 上凭空多一个拐点。
+struct WriteStage {
+    ordered: Option<Arc<OrderedWriter>>,
+    /// sorted：取下一片前先占一个槽，限制内存中已完成/在途的片数
+    fetch_slots: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl WriteStage {
+    fn new(order: WriteOrder, queue: usize) -> Self {
+        let n = queue.max(1);
+        match order {
+            WriteOrder::Sorted => Self {
+                ordered: Some(Arc::new(OrderedWriter::new(n))),
+                fetch_slots: Some(Arc::new(tokio::sync::Semaphore::new(n))),
+            },
+            WriteOrder::Arrival | WriteOrder::Auto => Self {
+                ordered: None,
+                fetch_slots: None,
+            },
+        }
+    }
+
+    async fn admit_fetch(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        match &self.fetch_slots {
+            Some(s) => s.clone().acquire_owned().await.ok(),
+            None => None,
+        }
+    }
+
+    async fn write(&self, order: usize, path: &Path, offset: u64, bytes: Vec<u8>) -> Result<()> {
+        if let Some(writer) = &self.ordered {
+            let p = path.to_path_buf();
+            return writer
+                .write(order, move || async move {
+                    write_piece_at(&p, offset, bytes).await
+                })
+                .await;
+        }
+        // arrival：保持旧路径，不额外串行化，也不占第二个信号量。
+        write_piece_at(path, offset, bytes).await
+    }
+
+    fn fail(&self, why: impl Into<String>) {
+        if let Some(writer) = &self.ordered {
+            writer.fail(why);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskKind {
+    Hdd,
+    Ssd,
+}
+
+impl DiskKind {
+    fn cache_str(self) -> &'static str {
+        match self {
+            Self::Hdd => "hdd",
+            Self::Ssd => "ssd",
+        }
+    }
+
+    fn from_cache_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hdd" => Some(Self::Hdd),
+            "ssd" => Some(Self::Ssd),
+            _ => None,
+        }
+    }
+}
+
+static DISK_KIND_MEMORY: OnceLock<StdMutex<HashMap<String, DiskKind>>> = OnceLock::new();
+static DISK_PROBE_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+
+fn disk_memory() -> &'static StdMutex<HashMap<String, DiskKind>> {
+    DISK_KIND_MEMORY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn probe_lock() -> std::sync::MutexGuard<'static, ()> {
+    DISK_PROBE_LOCK
+        .get_or_init(|| StdMutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn disk_kind_cache_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("MC_DISK_CACHE") {
+        return PathBuf::from(p);
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("mc-downloader").join("disk-kind.tsv")
+}
+
+fn cached_disk_kind(key: &str) -> Option<DiskKind> {
+    let text = std::fs::read_to_string(disk_kind_cache_path()).ok()?;
+    let mut found = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('\t') else {
+            continue;
+        };
+        if k.trim() == key {
+            found = DiskKind::from_cache_str(v);
+        }
+    }
+    found
+}
+
+fn remember_disk_kind(key: &str, kind: DiskKind) {
+    {
+        let mut mem = disk_memory().lock().unwrap_or_else(|e| e.into_inner());
+        mem.insert(key.to_string(), kind);
+    }
+    let path = disk_kind_cache_path();
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{key}\t{}", kind.cache_str());
+    }
+}
+
+/// 介质判定优先级：显式 MediaType > BusType 的保守启发。
+///
+/// USB 外置盘在 Windows 上常把 MediaType 报成 `Unspecified`；这里把未知的 USB
+/// 盘按机械盘处理（更慢但更安全的顺序写）。NVMe 明确按 SSD。
+fn classify_disk(bus: &str, media: &str) -> Option<DiskKind> {
+    let media = media.trim().to_ascii_lowercase();
+    if media.contains("ssd") {
+        return Some(DiskKind::Ssd);
+    }
+    if media.contains("hdd") {
+        return Some(DiskKind::Hdd);
+    }
+    match bus.trim().to_ascii_uppercase().as_str() {
+        "NVME" => Some(DiskKind::Ssd),
+        "USB" => Some(DiskKind::Hdd),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn volume_key(path: &Path) -> std::result::Result<String, String> {
+    use std::path::{Component, Prefix};
+    let abs = std::path::absolute(path).map_err(|e| format!("无法把目标路径转成绝对路径: {e}"))?;
+    for c in abs.components() {
+        if let Component::Prefix(prefix) = c {
+            return match prefix.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    Ok(format!("{}:", char::from(d).to_ascii_uppercase()))
+                }
+                _ => Err(format!("目标不是本地盘符路径: {}", abs.display())),
+            };
+        }
+    }
+    Err(format!("无法从目标路径解析盘符: {}", abs.display()))
+}
+
+#[cfg(not(windows))]
+fn volume_key(path: &Path) -> std::result::Result<String, String> {
+    Err(format!("当前平台未实现盘型探测（目标 {}）", path.display()))
+}
+
+#[cfg(windows)]
+fn probe_disk_sync(key: &str) -> std::result::Result<DiskKind, String> {
+    use std::process::Command;
+    let letter = key
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+        .ok_or_else(|| format!("无效盘符: {key}"))?;
+    let script = format!(
+        "$d = Get-Partition -DriveLetter '{letter}' -ErrorAction Stop | Get-Disk -ErrorAction Stop | Select-Object -First 1; \
+         $p = $d | Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         Write-Output (\"{{0}}|{{1}}|{{2}}\" -f $d.BusType, $p.MediaType, $d.FriendlyName)"
+    );
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("PowerShell 退出 {}: {}", out.status, stderr.trim()));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.matches('|').count() >= 2)
+        .ok_or_else(|| {
+            format!(
+                "PowerShell 没有返回 BusType|MediaType|Model: {}",
+                stdout.trim()
+            )
+        })?;
+    let mut fields = line.splitn(3, '|');
+    let bus = fields.next().unwrap_or_default();
+    let media = fields.next().unwrap_or_default();
+    classify_disk(bus, media).ok_or_else(|| format!("无法判断介质: {line}"))
+}
+
+#[cfg(not(windows))]
+fn probe_disk_sync(_key: &str) -> std::result::Result<DiskKind, String> {
+    Err("盘型探测只在 Windows 实现".to_string())
+}
+
+async fn detect_disk_kind(path: &Path) -> std::result::Result<DiskKind, String> {
+    if std::env::var_os("MC_DISK_PROBE")
+        .is_some_and(|v| v.to_string_lossy().eq_ignore_ascii_case("off"))
+    {
+        return Err("MC_DISK_PROBE=off（强制退化）".to_string());
+    }
+    let key = volume_key(path)?;
+    if let Ok(mem) = disk_memory().lock()
+        && let Some(k) = mem.get(&key).copied()
+    {
+        return Ok(k);
+    }
+    if let Some(k) = cached_disk_kind(&key) {
+        if let Ok(mut mem) = disk_memory().lock() {
+            mem.insert(key, k);
+        }
+        return Ok(k);
+    }
+
+    let probe_key = key.clone();
+    let detected = tokio::task::spawn_blocking(move || {
+        let _guard = probe_lock();
+        if let Some(k) = cached_disk_kind(&probe_key) {
+            return Ok(k);
+        }
+        let kind = probe_disk_sync(&probe_key)?;
+        remember_disk_kind(&probe_key, kind);
+        Ok::<_, String>(kind)
+    })
+    .await
+    .map_err(|e| format!("盘型探测线程异常: {e}"))??;
+    if let Ok(mut mem) = disk_memory().lock() {
+        mem.insert(key, detected);
+    }
+    Ok(detected)
+}
+
+fn auto_order_for(detected: &std::result::Result<DiskKind, String>) -> WriteOrder {
+    match detected {
+        Ok(DiskKind::Hdd) => WriteOrder::Sorted,
+        Ok(DiskKind::Ssd) | Err(_) => WriteOrder::Arrival,
+    }
+}
+
+async fn choose_write_order(dst: &Path, opts: &DownloadOpts) -> WriteOrder {
+    match opts.write_order {
+        WriteOrder::Sorted | WriteOrder::Arrival => return opts.write_order,
+        WriteOrder::Auto => {}
+    }
+    let detected = detect_disk_kind(dst).await;
+    let order = auto_order_for(&detected);
+    match detected {
+        Ok(DiskKind::Hdd) => println!("[*] 写序：{} 探测为机械盘，自动使用 sorted", dst.display()),
+        Ok(DiskKind::Ssd) => {
+            println!("[*] 写序：{} 探测为 SSD，自动使用 arrival", dst.display());
+        }
+        Err(why) => println!(
+            "[!] 写序：自动探测 {} 失败（{why}），退回 arrival（当前行为）",
+            dst.display()
+        ),
+    }
+    order
+}
+
 /// 分片下载：Range GET + 按偏移写同一临时文件。
 ///
 /// Windows 没有 `pwrite`，所以每个分片**独立打开一次文件句柄**再 seek+write
@@ -193,8 +620,10 @@ pub(super) async fn one_split(
     }
 
     let sched = Arc::new(PieceScheduler::new());
-    // 只排未完成的片段：位图在这里第一次被真正读到
-    let jobs: Vec<PieceJob> = table
+    // 只排未完成的片段：位图在这里第一次被真正读到。
+    // 排序是**写队列的判据**：续传时 pending 可能是一个个洞，不能拿 piece_idx 当偏移序号；
+    // 这里统一按 `start` 排，后面的 ordinal 也只在这个有序序列里有意义。
+    let mut jobs: Vec<PieceJob> = table
         .pending()
         .into_iter()
         .filter_map(|i| {
@@ -207,6 +636,13 @@ pub(super) async fn one_split(
             })
         })
         .collect();
+    jobs.sort_unstable_by_key(|j| j.start);
+    let write_positions: Arc<HashMap<u32, usize>> = Arc::new(
+        jobs.iter()
+            .enumerate()
+            .map(|(ordinal, job)| (job.piece_idx, ordinal))
+            .collect(),
+    );
     let n_pieces = jobs.len();
     sched.push_many(jobs).await;
     sched.close(); // 不会再有新分片
@@ -222,6 +658,16 @@ pub(super) async fn one_split(
         "[*] 分片：{n_pieces} 片 · 实际并发 {conns}（配置 {}；片大小 {piece_size} 字节）",
         opts.piece_conns
     );
+    let write_order = choose_write_order(dst, opts).await;
+    if write_order == WriteOrder::Sorted {
+        println!(
+            "[*] 写盘：sorted · 等待队列容量 {}",
+            opts.write_queue.max(1)
+        );
+    } else {
+        println!("[*] 写盘：arrival（旧路径）");
+    }
+    let write_stage = Arc::new(WriteStage::new(write_order, opts.write_queue));
     // 自适应模式：worker 数按上限开，实际并发由闸门控制
     let workers_n = if opts.adaptive {
         (conns * 2).min(n_pieces).max(1)
@@ -255,8 +701,16 @@ pub(super) async fn one_split(
         let gate = gate.clone();
         let tbl = table.clone();
         let validators = validators.clone();
+        let stage = write_stage.clone();
+        let positions = write_positions.clone();
         workers.push(tokio::spawn(async move {
-            while let Some(pj) = s.next().await {
+            loop {
+                // sorted 模式先占写通道槽位再取片：队列满时这里等待，
+                // 而不是把更多已完成分片留在内存里。
+                let _fetch_slot = stage.admit_fetch().await;
+                let Some(pj) = s.next().await else {
+                    break;
+                };
                 // adaptive：先在闸门里占一个槽（budget 由 tuner 动态调整）；非 adaptive 走 Semaphore。
                 // 两者都是 RAII：无论成功、失败还是被 abort，槽位都会在本次迭代结束时释放。
                 let _gate_permit = match &gate {
@@ -274,10 +728,10 @@ pub(super) async fn one_split(
                 // 上一个真实病因。`SourcesExhausted` 只表示"没有源可试了"，它本身不含原因；
                 // 不留档的话最终报错只剩"无可用源"，用户会以为是网络（审查 D1）。
                 let mut prev: Option<String> = None;
+                let mut fetched: Option<FetchedPiece> = None;
                 loop {
                     let pctx = PieceCtx {
                         client: &c,
-                        path: &t,
                         expect_total,
                         stall_secs,
                         pg: &pg,
@@ -285,8 +739,8 @@ pub(super) async fn one_split(
                         validators: validators.as_ref(),
                     };
                     match fetch_piece(&pj, &pctx, &mut tried).await {
-                        Ok(()) => {
-                            tbl.lock().await.mark_done(pj.piece_idx);
+                        Ok(piece) => {
+                            fetched = Some(piece);
                             break;
                         }
                         Err(e) => {
@@ -335,8 +789,21 @@ pub(super) async fn one_split(
                 }
                 // 闸门槽与信号量许可都由 RAII 在本次迭代结束时释放（见 _gate_permit / _sem_permit）
                 if let Some(e) = fatal {
+                    stage.fail(format!("{e:#}"));
                     return Err(e);
                 }
+                let Some(piece) = fetched else {
+                    return Err(anyhow::anyhow!("分片 {} 没有拿到响应体", pj.piece_idx));
+                };
+                let ordinal = positions
+                    .get(&pj.piece_idx)
+                    .copied()
+                    .unwrap_or(pj.piece_idx as usize);
+                if let Err(e) = stage.write(ordinal, &t, pj.start, piece.bytes).await {
+                    stage.fail(format!("{e:#}"));
+                    return Err(e);
+                }
+                tbl.lock().await.mark_done(pj.piece_idx);
             }
             Ok::<_, anyhow::Error>(())
         }));
@@ -463,12 +930,23 @@ pub(super) async fn one_split(
         match h.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                worker_err = Some(e);
-                break;
+                // `RangeUnsupported` 是唯一允许降级的错误，必须优先保留到下面。
+                // 普通错误可能是排序队列被 fail 后其它 worker 的次生错误；继续收完，
+                // 但不覆盖已经记下的第一现场。
+                if e.downcast_ref::<RangeUnsupported>().is_some() {
+                    worker_err = Some(e);
+                    break;
+                }
+                if worker_err.is_none() {
+                    worker_err = Some(e);
+                }
             }
             Err(join_err) => {
-                worker_err = Some(anyhow::anyhow!("分片 worker 异常退出: {join_err}"));
-                break;
+                let msg = format!("分片 worker 异常退出: {join_err}");
+                write_stage.fail(msg.clone());
+                if worker_err.is_none() {
+                    worker_err = Some(anyhow::anyhow!(msg));
+                }
             }
         }
     }
@@ -573,5 +1051,90 @@ mod tests {
         h.abort();
         let _ = h.await;
         assert_eq!(gate.inflight(), 0, "被 abort 之后槽位也必须还回来");
+    }
+
+    #[test]
+    fn auto_order_uses_rotational_heuristic_and_falls_back_to_arrival() {
+        assert_eq!(classify_disk("USB", "Unspecified"), Some(DiskKind::Hdd));
+        assert_eq!(classify_disk("NVMe", "SSD"), Some(DiskKind::Ssd));
+        assert_eq!(classify_disk("SATA", "Unspecified"), None);
+
+        assert_eq!(auto_order_for(&Ok(DiskKind::Hdd)), WriteOrder::Sorted);
+        assert_eq!(auto_order_for(&Ok(DiskKind::Ssd)), WriteOrder::Arrival);
+        let failed: std::result::Result<DiskKind, String> = Err("probe failed".into());
+        assert_eq!(
+            auto_order_for(&failed),
+            WriteOrder::Arrival,
+            "探测失败必须退回当前行为"
+        );
+    }
+
+    /// 乱序完成的片必须在写端重新排成 0,1,2,3。
+    #[tokio::test]
+    async fn sorted_writer_reorders_completion_to_offset_order() {
+        let w = Arc::new(OrderedWriter::new(8));
+        let trace = Arc::new(StdMutex::new(Vec::<usize>::new()));
+        let mut hs = Vec::new();
+        for (order, delay) in [(3u64, 5u64), (1, 20), (0, 40), (2, 10)] {
+            let ww = w.clone();
+            let tt = trace.clone();
+            hs.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                ww.write(order as usize, move || async move {
+                    tt.lock().unwrap().push(order as usize);
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for h in hs {
+            h.await.unwrap();
+        }
+        assert_eq!(*trace.lock().unwrap(), vec![0, 1, 2, 3]);
+    }
+
+    /// 队列满后后来的 worker 必须停住；前一片到达后所有片仍按序完成。
+    #[tokio::test]
+    async fn sorted_writer_caps_waiting_and_never_deadlocks_on_next_piece() {
+        let w = Arc::new(OrderedWriter::new(2));
+        let trace = Arc::new(StdMutex::new(Vec::<usize>::new()));
+        let mut hs = Vec::new();
+        for order in [1usize, 2, 3] {
+            let ww = w.clone();
+            let tt = trace.clone();
+            hs.push(tokio::spawn(async move {
+                ww.write(order, move || async move {
+                    tt.lock().unwrap().push(order);
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(w.waiting_len().await, 2, "最多只允许两片进入等待队列");
+        assert!(!hs[2].is_finished(), "队列满之后第三片必须被挡住");
+
+        let w0 = w.clone();
+        let t0 = trace.clone();
+        let h0 = tokio::spawn(async move {
+            w0.write(0, move || async move {
+                t0.lock().unwrap().push(0);
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(1), h0)
+            .await
+            .expect("第 0 片不能被容量耗尽死锁");
+        for h in hs {
+            tokio::time::timeout(Duration::from_secs(1), h)
+                .await
+                .expect("等待队列必须继续前进")
+                .unwrap();
+        }
+        assert_eq!(*trace.lock().unwrap(), vec![0, 1, 2, 3]);
     }
 }

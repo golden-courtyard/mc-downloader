@@ -34,6 +34,8 @@ fn every_global_flag_is_still_documented() {
         "--concurrency",
         "--piece-conns",
         "--adaptive",
+        "--write-order",
+        "--write-queue",
         "--timeout",
         "--max-speed",
         "--config",

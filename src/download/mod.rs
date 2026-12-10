@@ -17,10 +17,34 @@ pub use transfer::run;
 pub const DEFAULT_CONCURRENCY: usize = 16;
 /// 默认：单文件分片时的并发连接数
 pub const DEFAULT_PIECE_CONNS: usize = 4;
+/// 默认：按片序写时，最多允许同时等写盘的分片数
+pub const DEFAULT_WRITE_QUEUE: usize = 8;
 /// 低于此大小不分片
 const SPLIT_THRESHOLD: u64 = 8 * 1024 * 1024;
 /// 默认超时（秒）：只作用于建连与单次读，**不是**整请求总时限
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+/// 分片落盘顺序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteOrder {
+    /// 自动：机械盘用 `Sorted`，SSD 用 `Arrival`；探测失败退回 `Arrival`
+    #[default]
+    Auto,
+    /// 按分片起点排序后再写，牺牲一点并发换顺序写局部性
+    Sorted,
+    /// 保持旧行为：哪片先下载完就哪片先写
+    Arrival,
+}
+
+impl WriteOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sorted => "sorted",
+            Self::Arrival => "arrival",
+        }
+    }
+}
 
 /// 一次下载的全部参数。
 ///
@@ -39,6 +63,12 @@ pub struct DownloadOpts {
     pub piece_conns: usize,
     /// AIMD 自适应连接数
     pub adaptive: bool,
+    /// 分片落盘顺序；`Auto` 按目标盘类型选择
+    pub write_order: WriteOrder,
+    /// 按片序写的队列容量：最多允许多少片已完成但仍在等自己的写轮次
+    ///
+    /// 只对 `Sorted` 生效；`Arrival` 本来就是 worker 下载完立即写，worker 数即内存上界。
+    pub write_queue: usize,
     /// 建连超时 + 读超时（秒）
     pub timeout_secs: u64,
     /// 单个文件失败时是否继续下其余的。
@@ -81,6 +111,8 @@ impl Default for DownloadOpts {
             concurrency: DEFAULT_CONCURRENCY,
             piece_conns: DEFAULT_PIECE_CONNS,
             adaptive: false,
+            write_order: WriteOrder::Auto,
+            write_queue: DEFAULT_WRITE_QUEUE,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             continue_on_error: false,
             max_speed: None,
@@ -404,7 +436,6 @@ impl std::error::Error for RangeUnsupported {}
 /// 再加 `If-Range` 需要的验证器缓存必然爆表 —— 先重构再塞功能，顺序不能反。
 struct PieceCtx<'a> {
     client: &'a reqwest::Client,
-    path: &'a Path,
     /// 权威总长；`None` = 不知道原本多大，只校验格式不比对
     expect_total: Option<u64>,
     pg: &'a Arc<Progress>,
@@ -430,6 +461,8 @@ mod tests {
         assert_eq!(o.retries, 3);
         assert_eq!(o.timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert!(!o.adaptive);
+        assert_eq!(o.write_order, WriteOrder::Auto);
+        assert_eq!(o.write_queue, DEFAULT_WRITE_QUEUE);
         assert!(o.proxy.is_none());
     }
 

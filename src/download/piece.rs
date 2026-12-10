@@ -1,12 +1,36 @@
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
 
 use crate::scheduler::PieceJob;
 
 use super::{
     PieceCtx, RangeUnsupported, SourcesExhausted, StallGuard, reject_unrequested_encoding,
 };
+
+/// 一片已经通过长度与 Range 校验的响应体。
+///
+/// 下载和落盘拆开，是为了让写端按 `start` 排队；这个结构只在内存里存在，
+/// 不改变 `.part.state` 的任何判据。
+pub(super) struct FetchedPiece {
+    pub bytes: Vec<u8>,
+}
+
+/// 把一片写到 `.part` 的指定偏移。
+///
+/// Windows 没有 `pwrite`，所以每次独立打开句柄再 seek+write。这个函数只负责
+/// 一次完整写；排序与队列由调用方控制。
+pub(super) async fn write_piece_at(path: &Path, offset: u64, bytes: Vec<u8>) -> Result<()> {
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&p)?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(&bytes)?;
+        Ok(())
+    })
+    .await?
+}
 
 /// 从 416 响应的 `Content-Range: bytes */N` 里取**远端当前长度**（RFC 9110 §14.4）。
 ///
@@ -120,9 +144,8 @@ pub(super) async fn fetch_piece(
     pj: &PieceJob,
     ctx: &PieceCtx<'_>,
     tried: &mut Vec<usize>,
-) -> Result<()> {
+) -> Result<FetchedPiece> {
     let client = ctx.client;
-    let path = ctx.path;
     let expect_total = ctx.expect_total;
     let stall_secs = ctx.stall_secs;
     let pg = ctx.pg;
@@ -269,18 +292,8 @@ pub(super) async fn fetch_piece(
         );
     }
 
-    let p = path.to_path_buf();
-    let offset = pj.start;
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).open(&p)?;
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(&buf)?;
-        Ok(())
-    })
-    .await??;
-
     pool.record_success(idx, expect as u64, t0.elapsed().as_secs_f64());
-    Ok(())
+    Ok(FetchedPiece { bytes: buf })
 }
 
 #[cfg(test)]
