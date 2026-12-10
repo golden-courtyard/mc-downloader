@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::progress::Progress;
-use crate::source::SourcePool;
+use crate::source::{SourcePool, SourceShare};
 
 mod piece;
 mod split;
@@ -110,6 +110,10 @@ pub struct DownloadOpts {
     ///
     /// 探测失败后按 2 倍指数退避（2s -> 4s -> 8s ...），封顶 60s。
     pub source_cooldown_secs: u64,
+    /// 多源份额分配模式（默认 `auto`）。
+    ///
+    /// `off` 用于对照/回退：选源序列与改动前逐字一致。
+    pub source_share: SourceShare,
 }
 
 impl Default for DownloadOpts {
@@ -130,6 +134,7 @@ impl Default for DownloadOpts {
             require_sha1: false,
             source_probe_threshold: crate::source::DEFAULT_PROBE_THRESHOLD,
             source_cooldown_secs: crate::source::DEFAULT_COOLDOWN_SECS,
+            source_share: SourceShare::Auto,
         }
     }
 }
@@ -476,6 +481,7 @@ mod tests {
         assert_eq!(o.write_queue, DEFAULT_WRITE_QUEUE);
         assert_eq!(o.source_probe_threshold, 1);
         assert_eq!(o.source_cooldown_secs, 2);
+        assert_eq!(o.source_share, SourceShare::Auto);
         assert!(o.proxy.is_none());
     }
 

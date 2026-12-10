@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mc_downloader::commands::{self, Ctx};
 use mc_downloader::download::{DEFAULT_WRITE_QUEUE, DownloadOpts, WriteOrder};
+use mc_downloader::source::SourceShare;
 use mc_downloader::{config, pack, progress, settings, summary};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -90,6 +91,12 @@ struct Args {
     #[arg(long, global = true, value_name = "N")]
     source_cooldown_secs: Option<u64>,
 
+    /// 多源份额分配（默认 auto）
+    ///
+    /// `off` = 与改动前逐字一致的旧选源，用于对照/回退。
+    #[arg(long, global = true, value_enum, value_name = "MODE")]
+    source_share: Option<CliSourceShare>,
+
     /// 单个 zip 条目解压后的上限（字节；默认 2 GiB = 2147483648）
     #[arg(
         long,
@@ -133,6 +140,21 @@ impl From<CliWriteOrder> for WriteOrder {
         match value {
             CliWriteOrder::Sorted => Self::Sorted,
             CliWriteOrder::Arrival => Self::Arrival,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum CliSourceShare {
+    Auto,
+    Off,
+}
+
+impl From<CliSourceShare> for SourceShare {
+    fn from(value: CliSourceShare) -> Self {
+        match value {
+            CliSourceShare::Auto => Self::Auto,
+            CliSourceShare::Off => Self::Off,
         }
     }
 }
@@ -333,6 +355,11 @@ async fn main() -> Result<()> {
         .unwrap_or(dflt.source_cooldown_secs);
     merged.opts.source_probe_threshold = source_probe_threshold;
     merged.opts.source_cooldown_secs = source_cooldown_secs;
+    let source_share = args
+        .source_share
+        .map(SourceShare::from)
+        .unwrap_or(dflt.source_share);
+    merged.opts.source_share = source_share;
     merged.rows.push((
         "source_probe_threshold",
         source_probe_threshold.to_string(),
@@ -346,6 +373,15 @@ async fn main() -> Result<()> {
         "source_cooldown_secs",
         source_cooldown_secs.to_string(),
         if args.source_cooldown_secs.is_some() {
+            "cli"
+        } else {
+            "default"
+        },
+    ));
+    merged.rows.push((
+        "source_share",
+        source_share.as_str().to_string(),
+        if args.source_share.is_some() {
             "cli"
         } else {
             "default"
