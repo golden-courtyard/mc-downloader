@@ -1,6 +1,6 @@
 name: Release
 
-# 打 `mc-v*` 标签时：构建两个平台的二进制、打包、发 Release。
+# 打 `mc-v*` 标签时：构建两个平台的二进制、打包、生成 SHA256SUMS、发 Release。
 #
 # 为什么在 CI 里建而不是本机 `gh release create`：发布物要**能从标签复现**。
 # 本机产物看不出是哪个提交、哪个 toolchain 编的；这里 checkout 的就是标签本身。
@@ -83,12 +83,40 @@ jobs:
             echo "（每个键指到哪一层见 docs/user/sources.md）。只想下单个文件用 \`fetch\`，不需要源。";
             echo; echo "---"; echo; cat notes.md; } > body.md
           head -c 400 body.md; echo
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          set -eu
+          rm -f SHA256SUMS.txt
+          sha256sum --text \
+            mc-downloader-linux-x86_64.tar.gz \
+            mc-downloader-windows-x86_64.zip \
+            > SHA256SUMS.txt
+          {
+            echo
+            echo '---'
+            echo
+            echo '## SHA256SUMS.txt'
+            echo
+            echo '```text'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_WORKSPACE/body.md"
+          cat SHA256SUMS.txt
+
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: ${{ github.event.inputs.tag || github.ref_name }}
           body_path: body.md
-          files: dist/*
+          # v3 的 files 是换行分隔的列表；显式列出 manifest，确保它也作为资产上传。
+          files: |
+            dist/mc-downloader-linux-x86_64.tar.gz
+            dist/mc-downloader-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+          # 同一 tag 重跑时覆盖同名资产与正文，不追加第二份 manifest。
+          overwrite_files: true
+          append_body: false
           fail_on_unmatched_files: true
           # `-rc.N` / `-alpha.N` 一律标成 pre-release，免得陌生人当成正式版
           prerelease: ${{ contains(github.ref_name, '-rc.') || contains(github.ref_name, '-alpha.') }}
