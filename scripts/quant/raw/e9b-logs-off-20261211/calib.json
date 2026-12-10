@@ -1,0 +1,25 @@
+{
+  "single_A": {
+    "bytes": 4194304,
+    "secs": 1.355,
+    "bps": 3095134
+  },
+  "single_B": {
+    "bytes": 4194304,
+    "secs": 3.96,
+    "bps": 1059257
+  },
+  "single_C": {
+    "bytes": 4194304,
+    "secs": 3.96,
+    "bps": 1059228
+  },
+  "conc_A": {
+    "per_conn_bps": [
+      1609168,
+      1584076
+    ],
+    "aggregate_bps": 3166901,
+    "wall_secs": 2.649
+  }
+}
