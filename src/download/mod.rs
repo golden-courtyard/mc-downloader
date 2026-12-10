@@ -140,6 +140,9 @@ pub fn human_rate(bytes_per_sec: u64) -> String {
 pub fn client(opts: &DownloadOpts) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .user_agent(concat!("mc-downloader/", env!("CARGO_PKG_VERSION")))
+        // 100 与 reqwest 0.13.5 / hyper 1.x 的当前默认一致，也是常规 CDN、代理响应头的
+        // 宽松上界。显式钉住而不是吃默认值：响应头洪泛防护的边界不应随依赖升级悄悄漂移。
+        .http1_max_headers(100)
         .connect_timeout(Duration::from_secs(opts.timeout_secs))
         .read_timeout(Duration::from_secs(opts.timeout_secs));
     b = match &opts.proxy {
@@ -160,6 +163,55 @@ pub fn client(opts: &DownloadOpts) -> Result<reqwest::Client> {
         None => b.no_proxy(),
     };
     Ok(b.build()?)
+}
+
+/// 把请求错误归一为运行摘要可消费的稳定类别。
+///
+/// 这是纯函数：不打印、不读配置/全局状态，也不消耗或改写 `err`。同一个错误在日志、
+/// 重试决策与将来的运行摘要里必须得到同一个类别，因此分类逻辑不能再夹带 I/O。
+///
+/// 判定顺序有意为 DNS → timeout → TLS → connect。`reqwest::Error::is_connect()`
+/// 会覆盖建连阶段的 TLS 握手与超时；先查后两者，才能避免把它们吞成笼统的 `connect`。
+pub fn classify(err: &reqwest::Error) -> &'static str {
+    if err.is_dns() {
+        return "dns";
+    }
+    if err.is_timeout() {
+        return "timeout";
+    }
+    if source_chain_has_tls(std::error::Error::source(err)) {
+        return "tls";
+    }
+    if err.is_connect() {
+        return "connect";
+    }
+    "other"
+}
+
+/// 沿 `source()` 链找 TLS 特征。
+///
+/// 刻意从 `err.source()` 开始、不检查 reqwest 顶层错误的 `Display`：后者包含完整 URL，
+/// 拿它做字符串匹配会让 URL 里的 `https` 或查询参数制造假阳性。rustls 的 `Error`
+/// 自身没有下层 source，所以也必须检查链上的当前节点，而不只是最终根因。
+fn source_chain_has_tls(mut source: Option<&(dyn std::error::Error + 'static)>) -> bool {
+    const TLS_MARKERS: &[&str] = &[
+        "rustls",
+        "tls",
+        "webpki",
+        "certificate",
+        "handshake",
+        "received fatal alert",
+        "peer sent no certificates",
+    ];
+
+    while let Some(err) = source {
+        let text = err.to_string().to_ascii_lowercase();
+        if TLS_MARKERS.iter().any(|marker| text.contains(marker)) {
+            return true;
+        }
+        source = err.source();
+    }
+    false
 }
 
 /// 这个代理串是不是 SOCKS 系（`socks4` / `socks4a` / `socks5` / `socks5h`，大小写不敏感）。
@@ -389,6 +441,120 @@ mod tests {
     #[test]
     fn client_builds_with_default_opts() {
         assert!(client(&DownloadOpts::default()).is_ok());
+    }
+
+    /// 关闭端口必须落到 `connect`，而不是 DNS/TLS/other。
+    ///
+    /// 任务指定的探针是 `127.0.0.1:1`；Linux 上它稳定返回 ECONNREFUSED。
+    /// 本机 Windows 沙箱会把未监听的回环端口黑洞成 timeout，所以 Windows 分支改用
+    /// 无效广播地址，在同一个 hyper-util connector 层稳定制造 connect 失败。
+    #[tokio::test]
+    async fn classify_connection_refused() {
+        let url = if cfg!(windows) {
+            "http://255.255.255.255:1/"
+        } else {
+            "http://127.0.0.1:1/"
+        };
+        let c = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .expect("测试客户端应能构建");
+        let err = c.get(url).send().await.expect_err("端口 1 应当拒绝连接");
+        let class = classify(&err);
+        println!("closed port {url} => {class}");
+        assert_eq!(class, "connect", "{err:#?}");
+    }
+
+    /// `.invalid` 是保留 TLD，正常解析器必须给 NXDOMAIN；但不同 CI 的 resolver
+    /// 可能把解析失败包装成别的错误，所以默认忽略，只在有稳定 DNS 环境时手工跑。
+    #[tokio::test]
+    #[ignore = "依赖系统 DNS，默认测试必须离线可复现"]
+    async fn classify_dns_for_invalid_domain() {
+        let c = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .expect("测试客户端应能构建");
+        let err = c
+            .get("http://issue-24.invalid/")
+            .send()
+            .await
+            .expect_err(".invalid 域名不应解析成功");
+        let class = classify(&err);
+        println!("nonexistent domain issue-24.invalid => {class}");
+        assert_eq!(class, "dns", "{err:#?}");
+    }
+
+    /// 总超时必须落到 `timeout`。`is_connect()` 对连接阶段超时也可能为真，
+    /// 因而这个用例同时钉住 `classify` 里 timeout 先于 connect 的顺序。
+    #[tokio::test]
+    async fn classify_timeout_against_slow_local_server() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("应能监听回环临时端口");
+        let addr = listener.local_addr().expect("应能读取监听地址");
+        let slow_server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("应能接受测试连接");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let c = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(1))
+            .build()
+            .expect("测试客户端应能构建");
+        let err = c
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect_err("慢响应必须触发 1ms 总超时");
+        assert_eq!(classify(&err), "timeout", "{err:#?}");
+        slow_server.abort();
+    }
+
+    /// 真实 TLS 握手用例待 CI 有受控坏证书/本地 TLS 服务再补。
+    /// 这里先用合成错误链钉住“沿 source 链识别”的纯逻辑，避免 TLS 分支永远零覆盖。
+    #[test]
+    fn tls_is_detected_by_walking_source_chain() {
+        #[derive(Debug)]
+        struct ChainError {
+            message: &'static str,
+            source: Option<Box<ChainError>>,
+        }
+
+        impl std::fmt::Display for ChainError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.message)
+            }
+        }
+
+        impl std::error::Error for ChainError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_deref().map(|err| err as _)
+            }
+        }
+
+        let inner = ChainError {
+            message: "invalid peer certificate: UnknownIssuer",
+            source: None,
+        };
+        let outer = ChainError {
+            message: "connection failed",
+            source: Some(Box::new(inner)),
+        };
+        assert!(source_chain_has_tls(Some(&outer)));
+
+        let non_tls = ChainError {
+            message: "connection reset by peer",
+            source: None,
+        };
+        assert!(!source_chain_has_tls(Some(&non_tls)));
     }
 
     #[test]
