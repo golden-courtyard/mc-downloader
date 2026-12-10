@@ -124,6 +124,7 @@ pub async fn install(
             url: format!("{}/{rel}", lib.url.trim_end_matches('/')),
             path: format!("libraries/{rel}"),
             sha1: lib.sha1.clone(),
+            sha256: None,
             size: SizeHint::from_exact(lib.size),
             mirrors: Vec::new(),
         });

@@ -60,6 +60,7 @@ pub async fn install(
             url: e.url.clone(),
             path: e.path.clone(),
             sha1: e.sha1.clone(),
+            sha256: None,
             size: SizeHint::from_exact(e.size),
             mirrors: Vec::new(),
         })
@@ -181,6 +182,7 @@ async fn install_curseforge(
             url: e.url.clone(),
             path: e.path.clone(),
             sha1: e.sha1.clone(),
+            sha256: None,
             size: SizeHint::from_exact(e.size),
             mirrors: Vec::new(),
         })

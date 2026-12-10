@@ -193,6 +193,7 @@ pub fn job_from_url(
         url: url.to_string(),
         path,
         sha1: None,
+        sha256: None,
         size,
         mirrors,
     };

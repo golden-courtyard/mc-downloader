@@ -182,6 +182,7 @@ async fn run_one_task(
                         url: e.url,
                         path: e.file_name,
                         sha1: None,
+                        sha256: None,
                         size: SizeHint::Unknown, // 未知 ⇒ 走单流；不为此多发 N 次 HEAD
                         mirrors: Vec::new(),
                     })

@@ -107,6 +107,12 @@ enum Cmd {
     Fetch {
         /// 完整 URL
         url: String,
+        /// 期望的 SHA-1（十六进制）；不符会重下一次，仍不符则失败
+        #[arg(long, value_name = "HEX")]
+        sha1: Option<String>,
+        /// 期望的 SHA-256（十六进制）；与 --sha1 同时给出时两个都验
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
         /// 目标目录
         #[arg(short, long, default_value = ".")]
         dir: PathBuf,
@@ -302,6 +308,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Fetch {
             url,
+            sha1,
+            sha256,
             dir,
             size,
             name,
@@ -312,6 +320,8 @@ async fn main() -> Result<()> {
             commands::fetch::run(
                 commands::fetch::FetchArgs {
                     url,
+                    sha1,
+                    sha256,
                     dir,
                     size,
                     name,

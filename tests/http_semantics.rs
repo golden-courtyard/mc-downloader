@@ -395,6 +395,7 @@ fn job_with_sha1(url: &str, payload: &[u8]) -> Job {
         url: url.to_string(),
         path: "out.bin".to_string(),
         sha1: Some(sha1_hex(payload)),
+        sha256: None,
         size: SizeHint::Exact(payload.len() as u64),
         mirrors: Vec::new(),
     }
@@ -716,6 +717,7 @@ async fn declared_size_is_a_hint_not_a_check() {
         url: server.url("small.bin"),
         path: "out.bin".to_string(),
         sha1: None,
+        sha256: None,
         size: SizeHint::Hint(DECLARED),
         mirrors: Vec::new(),
     };
@@ -753,6 +755,7 @@ async fn job_path_traversal_is_rejected_before_any_network_action() {
         url: "http://127.0.0.1:1/never".to_string(),
         path: "../escaped.bin".to_string(),
         sha1: None,
+        sha256: None,
         size: SizeHint::Exact(1024),
         mirrors: Vec::new(),
     };

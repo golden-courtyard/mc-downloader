@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 
 use crate::commands::Ctx;
-use mc_downloader::version::SizeHint;
+use mc_downloader::version::{Hashes, SizeHint};
 use mc_downloader::{download, url_list};
 
 /// 下载单个 URL。
@@ -26,6 +26,8 @@ use mc_downloader::{download, url_list};
 /// 再加一个开关时这层不会继续膨胀。
 pub struct FetchArgs {
     pub url: String,
+    pub sha1: Option<String>,
+    pub sha256: Option<String>,
     pub dir: PathBuf,
     pub size: Option<u64>,
     pub name: Option<String>,
@@ -37,6 +39,8 @@ pub struct FetchArgs {
 pub async fn run(a: FetchArgs, ctx: &Ctx) -> Result<()> {
     let FetchArgs {
         url,
+        sha1,
+        sha256,
         dir,
         size,
         name,
@@ -78,14 +82,17 @@ pub async fn run(a: FetchArgs, ctx: &Ctx) -> Result<()> {
         }
     }
     let size_from_url = size.or(head_size);
+    let expected = Hashes::new(sha1, sha256, None);
 
     // 名字推导只有一份实现（lib 的 `job_from_url`），`run` 也走它
-    let (job, fell_back) = url_list::job_from_url(
+    let (mut job, fell_back) = url_list::job_from_url(
         &url,
         name.as_deref().or(cd_name.as_deref()),
         size_from_url.map_or(SizeHint::Unknown, SizeHint::Hint),
         mirrors.clone(),
     );
+    job.sha1 = expected.sha1.clone();
+    job.sha256 = expected.sha256.clone();
     let name = job.path.clone();
     if cd_name.is_some() && name == *cd_name.as_deref().unwrap_or("") {
         println!("[*] 落地名取自 Content-Disposition（服务器给的；--name 可以覆盖它）");
@@ -122,9 +129,43 @@ pub async fn run(a: FetchArgs, ctx: &Ctx) -> Result<()> {
         }
     }
     println!("[*] 网络 : {}", ctx.net);
-    download::run(&[job], &dir, &ctx.opts).await?;
+    if expected.has_digest() {
+        let mut labels = Vec::new();
+        if expected.sha1.is_some() {
+            labels.push("SHA-1");
+        }
+        if expected.sha256.is_some() {
+            labels.push("SHA-256");
+        }
+        println!("[*] 校验 : {}", labels.join(" + "));
+    }
+
+    download::run(std::slice::from_ref(&job), &dir, &ctx.opts).await?;
+    if !expected.is_empty() {
+        if let Err(first) = expected.verify_file(&dst).await {
+            eprintln!("[!] 完整性校验失败，删除已下载文件并重下一次: {first:#}");
+            remove_ignoring_missing(&dst).await?;
+            download::run(std::slice::from_ref(&job), &dir, &ctx.opts).await?;
+            if let Err(second) = expected.verify_file(&dst).await {
+                // 不把坏成品留在目录里；错误已经说明重下过一次。
+                remove_ignoring_missing(&dst).await?;
+                return Err(second).with_context(|| {
+                    format!("完整性校验失败（已重下一次仍不符）: {}", dst.display())
+                });
+            }
+        }
+        println!("[+] 校验通过 -> {}", dst.display());
+    }
     println!("[+] 完成 -> {}", dst.display());
     Ok(())
+}
+
+async fn remove_ignoring_missing(path: &std::path::Path) -> Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("删除校验失败的文件失败: {}", path.display())),
+    }
 }
 
 /// 把「名字」变成一个**校验过**的落点。
