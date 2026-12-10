@@ -81,3 +81,23 @@ fn print_config_works_without_a_subcommand_and_lists_every_key() {
         "--print-config 应告诉用户它在哪里找配置：\n{s}"
     );
 }
+
+/// zip 炸弹三道闸门的 CLI 契约：参数名与默认值都必须能从 `--help` 直接读到。
+#[test]
+fn zip_bomb_limits_are_documented_with_defaults() {
+    let h = help();
+    for (flag, default) in [
+        ("--zip-max-entry-bytes", "2147483648"),
+        ("--zip-max-total-bytes", "8589934592"),
+        ("--zip-max-compression-ratio", "1000"),
+    ] {
+        assert!(h.contains(flag), "`{flag}` 不在 --help 里了：\n{h}");
+        assert!(
+            h.contains(default),
+            "`{flag}` 的默认值 `{default}` 不在 --help 里：\n{h}"
+        );
+    }
+    assert!(h.contains("2 GiB"), "单条目默认值应写成 2 GiB：\n{h}");
+    assert!(h.contains("8 GiB"), "总量默认值应写成 8 GiB：\n{h}");
+    assert!(h.contains("1000:1"), "压缩比默认值应写成 1000:1：\n{h}");
+}

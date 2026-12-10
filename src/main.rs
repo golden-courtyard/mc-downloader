@@ -3,7 +3,7 @@ mod commands;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mc_downloader::download::DownloadOpts;
-use mc_downloader::{config, progress, settings};
+use mc_downloader::{config, pack, progress, settings};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -63,6 +63,33 @@ struct Args {
     /// 没有 SHA1 的文件直接拒绝下载（默认关）
     #[arg(long = "require-sha1", global = true)]
     require_sha1: bool,
+
+    /// 单个 zip 条目解压后的上限（字节；默认 2 GiB = 2147483648）
+    #[arg(
+        long,
+        global = true,
+        value_name = "BYTES",
+        default_value_t = pack::DEFAULT_MAX_ENTRY_BYTES
+    )]
+    zip_max_entry_bytes: u64,
+
+    /// 一次整合包解压的累计上限（字节；默认 8 GiB = 8589934592）
+    #[arg(
+        long,
+        global = true,
+        value_name = "BYTES",
+        default_value_t = pack::DEFAULT_MAX_TOTAL_BYTES
+    )]
+    zip_max_total_bytes: u64,
+
+    /// 最大压缩比（解压后 / 压缩后，默认 1000:1）
+    #[arg(
+        long,
+        global = true,
+        value_name = "RATIO",
+        default_value_t = pack::DEFAULT_MAX_COMPRESSION_RATIO
+    )]
+    zip_max_compression_ratio: u64,
 
     /// 子命令（`--print-config` 时可以不写）
     #[command(subcommand)]
@@ -214,6 +241,14 @@ async fn main() -> Result<()> {
         // 非 verify 子命令原样放回，后续配置加载与分派逻辑保持原行为。
         other => args.cmd = other,
     }
+
+    // zip 炸弹闸门走 CLI：解压路径在库里的 blocking 代码中，启动时一次性设置，
+    // 保证 `pack` 子命令与 `run` 脚本里的 pack 任务使用同一组额度。
+    pack::set_zip_limits(pack::ZipLimits {
+        max_entry_bytes: args.zip_max_entry_bytes,
+        max_total_bytes: args.zip_max_total_bytes,
+        max_compression_ratio: args.zip_max_compression_ratio,
+    })?;
 
     // CLI 显式给 > 脚本（仅 run）> 用户配置 > 内置默认
     let dflt = DownloadOpts::default();
