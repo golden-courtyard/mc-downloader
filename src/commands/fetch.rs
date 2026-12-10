@@ -48,18 +48,24 @@ pub async fn run(a: FetchArgs, ctx: &Ctx) -> Result<()> {
 
     // 名字优先级（issue #16）：`--name` > `Content-Disposition` > URL 末段 > `out.bin`
     //
-    // 为什么要多发一次 HEAD：`Content-Disposition` 是"服务器决定文件名"的标准手段，
-    // 而我们此前**完全不读**它。只在**用户没给 `--name`** 时才去问这一次（给了名字就没必要），
-    // 而 `--size` 也没给时本来就要发 HEAD —— 两件事共用一个响应。
+    // HEAD 有两个彼此独立的需求，不能再用一个条件把另一个捎带掉：
+    // - size 未知时必须探测大小，否则分片无据；
+    // - 用户没给 `--name` 且没关 CD 时，才需要问服务器要落地名。
+    // 任一为真就发一次 HEAD，两件事共用一个响应。
+    let want_size = size.is_none();
+    let want_cd = name.is_none() && !no_content_disposition;
     let mut cd_name: Option<String> = None;
     let mut head_size: Option<u64> = None;
-    if name.is_none() && (!no_content_disposition || size.is_none()) {
+    if want_size || want_cd {
         match client.head(&url).send().await {
+            Ok(resp) if !resp.status().is_success() => {
+                eprintln!("[!] HEAD 返回 HTTP {}，继续按 GET 下载", resp.status());
+            }
             Ok(resp) => {
-                if size.is_none() {
+                if want_size {
                     head_size = download::header_content_length(&resp);
                 }
-                if !no_content_disposition {
+                if want_cd {
                     cd_name = resp
                         .headers()
                         .get(reqwest::header::CONTENT_DISPOSITION)
@@ -67,8 +73,8 @@ pub async fn run(a: FetchArgs, ctx: &Ctx) -> Result<()> {
                         .and_then(mc_downloader::httpname::filename_from_content_disposition);
                 }
             }
-            // HEAD 不支持（405/501）或网络抖动都不该让下载失败：回落 URL 推导
-            Err(e) => eprintln!("[!] HEAD 探测失败（{e}），落地名按 URL 推导"),
+            // HEAD 不支持（405/501）或网络抖动都不该让下载失败：继续走 GET。
+            Err(e) => eprintln!("[!] HEAD 探测失败（{e}），继续按 GET 下载"),
         }
     }
     let size_from_url = size.or(head_size);
@@ -111,7 +117,8 @@ pub async fn run(a: FetchArgs, ctx: &Ctx) -> Result<()> {
     match size {
         Some(n) => println!("[*] 大小 : {n} bytes ({:.1} MB)", n as f64 / 1048576.0),
         None => {
-            println!("[*] 大小 : 未知（服务器未给 Content-Length，如 chunked）=> 单流下载，不分片")
+            println!("[*] 大小 : 未知（服务器未给 Content-Length，如 chunked）=> 单流下载，不分片");
+            eprintln!("[!] 大小未知，单流下载，不分片（--piece-conns 不生效）");
         }
     }
     println!("[*] 网络 : {}", ctx.net);
