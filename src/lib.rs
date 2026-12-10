@@ -19,6 +19,7 @@ pub mod progress;
 pub mod scheduler;
 pub mod settings;
 pub mod source;
+pub mod summary;
 pub mod url_list;
 pub mod vanilla;
 pub mod verify;

@@ -3,7 +3,7 @@ mod commands;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mc_downloader::download::DownloadOpts;
-use mc_downloader::{config, pack, progress, settings};
+use mc_downloader::{config, pack, progress, settings, summary};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -125,6 +125,12 @@ enum Cmd {
         /// 任务并行执行（默认串行）
         #[arg(long)]
         parallel: bool,
+        /// 运行摘要写到指定路径（默认：脚本同目录的 `.mc-run-summary.json`）
+        #[arg(long, value_name = "PATH", conflicts_with = "no_summary")]
+        summary: Option<PathBuf>,
+        /// 不写运行摘要
+        #[arg(long = "no-summary")]
+        no_summary: bool,
     },
     /// 下载单个 URL 到目录（分片 + 续传 + 重试 + 限速；长度未知时自动单流）
     ///
@@ -345,8 +351,24 @@ async fn main() -> Result<()> {
         Cmd::Vanilla { version, dir } => {
             commands::vanilla::run(version, dir, &ctx).await?;
         }
-        Cmd::Run { script, parallel } => {
-            let cfg = config::Config::load(&script)?;
+        Cmd::Run {
+            script,
+            parallel,
+            summary: summary_path,
+            no_summary,
+        } => {
+            let summary_cfg =
+                summary::SummaryConfig::for_script(&script, summary_path.as_deref(), no_summary);
+            let cfg = match config::Config::load(&script) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let aliases = summary::SourceAliases::from_settings(&ctx.source);
+                    if let Err(write_err) = summary::write_failure(&summary_cfg, &aliases, &e) {
+                        eprintln!("[!] 运行摘要写入失败（不影响退出码）: {write_err}");
+                    }
+                    return Err(e);
+                }
+            };
 
             // 优先级：CLI 显式 > 脚本 > 用户配置 > 内置默认
             let script_layer = settings::Settings {
@@ -382,6 +404,7 @@ async fn main() -> Result<()> {
                 &opts,
                 &ctx.source,
                 ctx.config_path.as_deref(),
+                &summary_cfg,
             )
             .await?;
         }

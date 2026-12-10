@@ -141,11 +141,13 @@ pub(super) async fn one_split(
     // 只有 `.part` 没有状态文件时无法知道哪些片段完整（稀疏文件的空洞读出来是 0），
     // 只能从头下 —— 宁可重下，不要拼出坏文件。
     if tmp.exists() {
+        crate::summary::record_resume_attempt();
         // 必须用**实际** piece_conns 重建判据：片大小是 size/conns 的函数，
         // 用默认 4 去对照会让 `--piece-conns 8` 这类配置的续传永远失效（静默重下）。
         match PieceState::load_with_conns(&tmp, size, opts.piece_conns) {
             Some(t) => {
                 if t.done_count() > 0 {
+                    crate::summary::record_resume_skipped(t.done_count() as u64);
                     println!(
                         "[*] 续传：已完成 {}/{} 片，只补缺口",
                         t.done_count(),
@@ -185,6 +187,7 @@ pub(super) async fn one_split(
         m
     };
     let pool = Arc::new(SourcePool::new(&mirrors));
+    let mut summary_pool = crate::summary::watch_pool(pool.clone());
     if mirrors.len() > 1 {
         println!("[*] 多源: {} 个", mirrors.len());
     }
@@ -287,6 +290,17 @@ pub(super) async fn one_split(
                             break;
                         }
                         Err(e) => {
+                            // 源级失败：两个标记类型不是"源坏了"——
+                            // RangeUnsupported 是源不支持分片（降级即可），
+                            // SourcesExhausted 是已经没有源可试。其余错误都记到
+                            // 本次实际用过的那个源上（含连接超时这类 SourcePool 不记的）。
+                            if e.downcast_ref::<RangeUnsupported>().is_none()
+                                && e.downcast_ref::<SourcesExhausted>().is_none()
+                                && let Some(idx) = tried.last().copied()
+                                && let Some(url) = pool.url_of(idx)
+                            {
+                                crate::summary::record_source_failure(&url);
+                            }
                             // 服务器回 200（整份）：重试只会再撞一次，直接把标记抛上去让
                             // `one_split` 降级成单流。
                             if e.downcast_ref::<RangeUnsupported>().is_some() {
@@ -314,6 +328,7 @@ pub(super) async fn one_split(
                                 backoff_seed(pj.piece_idx as usize),
                             ))
                             .await;
+                            crate::summary::record_retry();
                             attempt += 1;
                         }
                     }
@@ -468,6 +483,7 @@ pub(super) async fn one_split(
             // 显式 abort：`return one_stream(...).await` 会**先**把 future 跑完再 drop 本地变量，
             // 所以这里不能指望 `TaskGroup::drop` 的时机。
             workers.abort_all();
+            summary_pool.discard();
             pg.reset_to(done_before);
             PieceState::remove(&tmp);
             println!("[*] 服务器对 Range 回 200（整份），已退回单流下载");

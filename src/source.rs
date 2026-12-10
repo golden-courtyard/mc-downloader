@@ -15,12 +15,22 @@ const FAIL_PENALTY: f64 = 0.5;
 /// 吞吐下限，避免被压到 0 后永不复用
 const MIN_BPS: f64 = 64.0 * 1024.0;
 
+/// 一个源在一次分片池里的累计统计。`summary` 模块只读这个结构，不碰 URL 的展示。
+#[derive(Debug, Clone)]
+pub struct SourceStat {
+    pub url: String,
+    pub ewma_bps: f64,
+    pub pieces: u64,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 struct SourceState {
     url: String,
     ewma_bps: f64,
     fail_streak: u32,
     used: u64,
+    bytes: u64,
 }
 
 #[derive(Debug)]
@@ -42,6 +52,7 @@ impl SourcePool {
                 ewma_bps: INITIAL_BPS,
                 fail_streak: 0,
                 used: 0,
+                bytes: 0,
             })
             .collect();
         Self {
@@ -110,6 +121,7 @@ impl SourcePool {
         };
         if let Some(s) = g.get_mut(idx) {
             s.used += 1;
+            s.bytes = s.bytes.saturating_add(bytes);
             s.fail_streak = 0;
             if secs > 0.0 {
                 let sample = bytes as f64 / secs;
@@ -135,6 +147,22 @@ impl SourcePool {
             s.fail_streak += 1;
             s.ewma_bps = (s.ewma_bps * FAIL_PENALTY).max(MIN_BPS);
         }
+    }
+
+    /// 给运行摘要用的快照：成功片数、累计字节与 ewma。
+    pub fn stats(&self) -> Vec<SourceStat> {
+        let g = match self.sources.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.iter()
+            .map(|s| SourceStat {
+                url: s.url.clone(),
+                ewma_bps: s.ewma_bps,
+                pieces: s.used,
+                bytes: s.bytes,
+            })
+            .collect()
     }
 
     /// 调试用：当前的源与吞吐估计
@@ -222,6 +250,20 @@ mod tests {
         }
         let high = p.snapshot()[0].1;
         assert!(high > low, "成功后应恢复: {low} -> {high}");
+    }
+
+    #[test]
+    fn stats_track_success_pieces_and_bytes() {
+        let p = pool();
+        p.record_success(0, 100, 1.0);
+        p.record_success(0, 50, 1.0);
+        let stats = p.stats();
+        assert_eq!(stats[0].pieces, 2);
+        assert_eq!(stats[0].bytes, 150);
+        assert!(stats[0].ewma_bps > 0.0);
+        // 失败只影响调度权重，不该冒充成功片
+        p.record_failure(0);
+        assert_eq!(p.stats()[0].pieces, 2);
     }
 
     #[test]
