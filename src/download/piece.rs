@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use crate::scheduler::PieceJob;
 
@@ -16,6 +17,13 @@ use super::{
 pub(super) struct FetchedPiece {
     pub bytes: Vec<u8>,
 }
+
+/// 读流过程中的 EWMA 采样间隔：达到任一条件就提交一次局部增量。
+///
+/// 256 KiB 让大块传输不必等到 100 ms；100 ms 让慢源（每块远小于 256 KiB）
+/// 也能在整片完成前暴露真实速率。两者都只是上限，不会为每个 chunk 加锁。
+const PROGRESS_SAMPLE_BYTES: u64 = 256 * 1024;
+const PROGRESS_SAMPLE_SECS: f64 = 0.1;
 
 /// 把一片写到 `.part` 的指定偏移。
 ///
@@ -154,9 +162,11 @@ pub(super) async fn fetch_piece(
     // 这样前几片记录的 ewma 才能影响后几片的选择 —— 建 job 时选死就学不到东西。
     // 只抛标记类型、不在这儿加 context：外层重试循环会补上「分片 N 无可用源」，
     // 两处都加会让错误链里出现两次「分片 N」。
-    let (idx, epoch) = pool
+    let source_pick = pool
         .pick_excluding(tried)
         .ok_or_else(|| anyhow::Error::new(SourcesExhausted))?;
+    let idx = source_pick.idx();
+    let epoch = source_pick.epoch();
     // 探测权从拿到选源结果起就交给 RAII：RangeUnsupported 早退、任务 abort 或
     // panic 都不会把 HalfOpen 的 `probe_in_flight` 永久留在 true。
     let probe_guard = pool.probe_guard(idx, epoch);
@@ -284,6 +294,10 @@ pub(super) async fn fetch_piece(
     let mut buf = Vec::with_capacity(expect);
     let mut stall = StallGuard::new(stall_secs);
     let mut stream = resp.bytes_stream();
+    // #19 主修复：不能等整片完成才汇报。按 256 KiB / 100 ms 把局部字节增量
+    // 交给 SourcePool 更新 EWMA；锁只在 flush 时拿一次，读循环本身仍是纯本地累加。
+    let mut progress_bytes = 0u64;
+    let mut progress_started = Instant::now();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.inspect_err(|_| pool.record_failure(idx, epoch))?;
         stall
@@ -292,6 +306,21 @@ pub(super) async fn fetch_piece(
         // 限速点：分片 worker 也过同一个令牌桶 ⇒ 总带宽是全局上限，不是每连接各一份
         pg.add_throttled(chunk.len() as u64).await;
         buf.extend_from_slice(&chunk);
+        progress_bytes += chunk.len() as u64;
+        let elapsed = progress_started.elapsed().as_secs_f64();
+        if progress_bytes >= PROGRESS_SAMPLE_BYTES || elapsed >= PROGRESS_SAMPLE_SECS {
+            pool.record_progress(idx, epoch, progress_bytes, elapsed);
+            progress_bytes = 0;
+            progress_started = Instant::now();
+        }
+    }
+    if progress_bytes > 0 {
+        pool.record_progress(
+            idx,
+            epoch,
+            progress_bytes,
+            progress_started.elapsed().as_secs_f64(),
+        );
     }
     if buf.len() != expect {
         pool.record_failure(idx, epoch);
