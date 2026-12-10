@@ -154,9 +154,12 @@ pub(super) async fn fetch_piece(
     // 这样前几片记录的 ewma 才能影响后几片的选择 —— 建 job 时选死就学不到东西。
     // 只抛标记类型、不在这儿加 context：外层重试循环会补上「分片 N 无可用源」，
     // 两处都加会让错误链里出现两次「分片 N」。
-    let idx = pool
+    let (idx, epoch) = pool
         .pick_excluding(tried)
         .ok_or_else(|| anyhow::Error::new(SourcesExhausted))?;
+    // 探测权从拿到选源结果起就交给 RAII：RangeUnsupported 早退、任务 abort 或
+    // panic 都不会把 HalfOpen 的 `probe_in_flight` 永久留在 true。
+    let probe_guard = pool.probe_guard(idx, epoch);
     // 尝试**之前**就记下：失败也必须算"这个源试过了"，否则会原地重试到耗尽
     tried.push(idx);
     let url = pool
@@ -180,10 +183,13 @@ pub(super) async fn fetch_piece(
     }
     // 连接失败 / 超时也必须落到 record_failure：`?` 直接抛出去的 reqwest 错误
     // 之前只进了 summary，SourcePool 看不到 —— 端口关掉的坏源会永远停在 Closed。
-    let resp = req.send().await.inspect_err(|_| pool.record_failure(idx))?;
+    let resp = req
+        .send()
+        .await
+        .inspect_err(|_| pool.record_failure(idx, epoch))?;
 
     // #10 第 2 项：未经请求的压缩 ⇒ 拒绝（否则写出内容错误的文件，而没 sha1 时没人能发现）
-    reject_unrequested_encoding(&resp).inspect_err(|_| pool.record_failure(idx))?;
+    reject_unrequested_encoding(&resp).inspect_err(|_| pool.record_failure(idx, epoch))?;
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         let status = resp.status();
         if status == reqwest::StatusCode::OK {
@@ -199,7 +205,7 @@ pub(super) async fn fetch_piece(
             //
             // 而且 416 的 `Content-Range` 往往带 `bytes */N`（RFC 9110 §14.4）——
             // N 就是**远端当前长度**。把它写进错误里，用户不用再自己去 HEAD 一次。
-            pool.record_failure(idx);
+            pool.record_failure(idx, epoch);
             let actual = resp
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
@@ -225,7 +231,7 @@ pub(super) async fn fetch_piece(
             // 那条路经我们已经当降级处理了。412 是**防御性**分支：有些服务器/代理把验证器当硬前置条件。
             // 不管哪种，含义都是"远端对象变了"—— 别报成"不支持 Range"。
             // 开着 `--if-range` 时才会走到这；没开就是源自己发的怪状态码。
-            pool.record_failure(idx);
+            pool.record_failure(idx, epoch);
             anyhow::bail!(
                 "服务器回 412（前置条件不满足）：远端文件在下载期间被替换 —— \
                  我们发的验证器已过期。\n\
@@ -233,7 +239,7 @@ pub(super) async fn fetch_piece(
                  （本次请求 bytes={req_start}-{req_end_incl}）"
             );
         }
-        pool.record_failure(idx);
+        pool.record_failure(idx, epoch);
         anyhow::bail!("服务器不支持 Range（HTTP {status}），无法分片: {url}");
     }
 
@@ -247,12 +253,12 @@ pub(super) async fn fetch_piece(
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .ok_or_else(|| anyhow::anyhow!("服务器未返回 Content-Range（206 必须带它）: {url}"))
-        .inspect_err(|_| pool.record_failure(idx))?
+        .inspect_err(|_| pool.record_failure(idx, epoch))?
         .to_str()
         .with_context(|| format!("Content-Range 不是合法 ASCII: {url}"))
-        .inspect_err(|_| pool.record_failure(idx))?;
+        .inspect_err(|_| pool.record_failure(idx, epoch))?;
     if let Err(e) = check_content_range(cr, req_start, req_end_incl, expect_total) {
-        pool.record_failure(idx);
+        pool.record_failure(idx, epoch);
         return Err(e)
             .with_context(|| format!("分片 {} 的 Content-Range 校验失败: {url}", pj.piece_idx));
     }
@@ -279,16 +285,16 @@ pub(super) async fn fetch_piece(
     let mut stall = StallGuard::new(stall_secs);
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.inspect_err(|_| pool.record_failure(idx))?;
+        let chunk = chunk.inspect_err(|_| pool.record_failure(idx, epoch))?;
         stall
             .note(chunk.len() as u64)
-            .inspect_err(|_| pool.record_failure(idx))?;
+            .inspect_err(|_| pool.record_failure(idx, epoch))?;
         // 限速点：分片 worker 也过同一个令牌桶 ⇒ 总带宽是全局上限，不是每连接各一份
         pg.add_throttled(chunk.len() as u64).await;
         buf.extend_from_slice(&chunk);
     }
     if buf.len() != expect {
-        pool.record_failure(idx);
+        pool.record_failure(idx, epoch);
         anyhow::bail!(
             "分片 {} 长度不符: {} != {}",
             pj.piece_idx,
@@ -297,13 +303,21 @@ pub(super) async fn fetch_piece(
         );
     }
 
-    pool.record_success(idx, expect as u64, t0.elapsed().as_secs_f64());
+    pool.record_success(idx, epoch, expect as u64, t0.elapsed().as_secs_f64());
+    probe_guard.settle();
     Ok(FetchedPiece { bytes: buf })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::Progress;
+    use crate::source::SourcePool;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
 
     /// `If-Range` 只接受**强**验证器（RFC 9110 §13.1.5）：弱 ETag 不行，得退 `Last-Modified`。
     #[test]
@@ -420,5 +434,71 @@ mod tests {
         // 区间已经错了时优先报区间（更具体），不要被总长那条抢先
         let e = check_content_range("bytes 100-199/1001", 101, 199, Some(1000)).unwrap_err();
         assert!(format!("{e:#}").contains("与请求的分片不符"));
+    }
+
+    /// HTTP 层回归：响应声明 32 字节，只发 16 字节就断开。
+    ///
+    /// 这里直接走 `fetch_piece`，不靠完整 `run` 的最终 SHA1 兜底；断言
+    /// `fail_streak == 1`，防止读流错误和长度检查各记一次，导致一次坏响应
+    /// 把一个源算成两次连续失败。
+    #[tokio::test]
+    async fn truncated_http_body_records_one_source_failure() {
+        let (url, server) = truncated_origin();
+        let pool = Arc::new(SourcePool::with_config(&[url], 100, Duration::from_secs(2)));
+        let client = reqwest::Client::new();
+        let pg = Progress::new(32);
+        let pj = PieceJob {
+            file_idx: 0,
+            piece_idx: 0,
+            start: 0,
+            end: 32,
+        };
+        let mut tried = Vec::new();
+        let ctx = PieceCtx {
+            client: &client,
+            expect_total: Some(32),
+            pg: &pg,
+            pool: &pool,
+            stall_secs: 30,
+            validators: None,
+        };
+
+        let result = fetch_piece(&pj, &ctx, &mut tried).await;
+        let Err(err) = result else {
+            panic!("截断的 206 响应不能被当成完整分片");
+        };
+        server.join().expect("fake origin 线程异常");
+
+        assert_eq!(tried, vec![0], "一次 fetch 只应命中原源一次");
+        assert_eq!(
+            pool.fail_streak_for_test(0),
+            1,
+            "读流中断/长度不符只能记一次失败，实际错误: {err:#}"
+        );
+        assert_eq!(pool.stats()[0].pieces, 0, "失败响应不能计入成功片");
+    }
+
+    /// 仿 `tests/http_semantics.rs` 的 fakeorigin：只接一条连接，声明 32 字节，
+    /// 发 16 字节后关闭。被测试函数只请求一个分片，因此无需解析 Range。
+    fn truncated_origin() -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("绑定 fake origin 失败");
+        let addr = listener.local_addr().expect("读取 fake origin 地址失败");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("fake origin accept 失败");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("设置 fake origin 读超时失败");
+            let mut req = [0u8; 4096];
+            let _ = stream.read(&mut req).expect("读取 Range 请求失败");
+            let response = concat!(
+                "HTTP/1.1 206 Partial Content\r\n",
+                "Content-Range: bytes 0-31/32\r\n",
+                "Content-Length: 32\r\n",
+                "Connection: close\r\n\r\n",
+            );
+            stream.write_all(response.as_bytes()).expect("写响应头失败");
+            stream.write_all(&[0x5au8; 16]).expect("写截断响应体失败");
+        });
+        (format!("http://{addr}/piece.bin"), handle)
     }
 }
