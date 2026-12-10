@@ -1,5 +1,8 @@
 use anyhow::{Result, bail};
 use serde::Deserialize;
+use std::collections::HashMap;
+
+use crate::version::{Hashes, reject_unknown_hash_labels};
 
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
@@ -18,6 +21,27 @@ pub struct Ver {
     /// 缺失时必须照旧可用，不能因为"没哈希"就拒绝整个版本。
     #[serde(default)]
     pub sha1: Option<String>,
+    /// 可选的版本 JSON SHA256；不是 Mojang 当前字段，供自有镜像层补齐。
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// 可选的标签化哈希对象；未知算法标签会被 serde 拒绝。
+    #[serde(default)]
+    pub hashes: Option<Hashes>,
+    /// 捕获剩余字段，仅用于拒绝 `sha512` 这类未认识算法标签。
+    #[serde(default, flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl Ver {
+    pub fn expected_hashes(&self) -> Result<Hashes> {
+        reject_unknown_hash_labels(self.extra.keys().map(String::as_str))?;
+        Hashes::from_sources(
+            self.sha1.clone(),
+            self.sha256.clone(),
+            None,
+            self.hashes.as_ref(),
+        )
+    }
 }
 
 /// `url` 是用户配的版本清单地址（`[source].metadata`）。**没有默认值**（issue #15）。
@@ -72,5 +96,27 @@ mod tests {
 
         assert!(m.versions[0].sha1.is_none());
         assert_eq!(m.versions[0].id, "1.20.1");
+    }
+    #[test]
+    fn version_sha256_is_preserved() {
+        let m: Manifest = serde_json::from_str(
+            r#"{"versions":[{"id":"1.20.1","url":"https://example.invalid/1.20.1.json","type":"release","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}"#,
+        )
+        .expect("解析带 sha256 的 manifest");
+        let hashes = m.versions[0].expected_hashes().expect("合并哈希");
+        assert_eq!(
+            hashes.sha256.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn unknown_flat_hash_algorithm_is_rejected_when_used() {
+        let m: Manifest = serde_json::from_str(
+            r#"{"versions":[{"id":"1.20.1","url":"https://example.invalid/1.20.1.json","type":"release","sha512":"abcd"}]}"#,
+        )
+        .expect("未知字段先捕获，使用时拒绝");
+        let err = m.versions[0].expected_hashes().unwrap_err().to_string();
+        assert!(err.contains("未知哈希算法标签"), "{err}");
     }
 }

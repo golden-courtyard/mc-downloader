@@ -172,6 +172,7 @@ fn job(url: String, size: u64, dst: &std::path::Path) -> Job {
         url,
         path: dst.file_name().unwrap().to_string_lossy().to_string(),
         sha1: None,
+        sha256: None,
         size: SizeHint::Exact(size),
         mirrors: vec![],
     }

@@ -153,6 +153,7 @@ pub fn jobs_from_profiles(jsons: &[(&str, &str)], allowed: &[String]) -> Result<
                 url: art.url.clone(),
                 path: format!("libraries/{}", art.path),
                 sha1: art.sha1.clone(),
+                sha256: None,
                 size: SizeHint::from_exact(art.size),
                 mirrors: Vec::new(),
             });
