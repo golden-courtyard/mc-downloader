@@ -83,22 +83,12 @@ struct Args {
     ///
     /// 熔断后该源在冷却期内不参与分配；冷却到期只放一个探测，
     /// 探测成功才恢复。`--source-probe-threshold 1` 表示第一次失败就熔断。
-    #[arg(
-        long,
-        global = true,
-        value_name = "N",
-        default_value_t = mc_downloader::source::DEFAULT_PROBE_THRESHOLD
-    )]
-    source_probe_threshold: u32,
+    #[arg(long, global = true, value_name = "N")]
+    source_probe_threshold: Option<u32>,
 
     /// 源首次熔断的基础冷却秒数（默认 2，指数退避封顶 60s）
-    #[arg(
-        long,
-        global = true,
-        value_name = "N",
-        default_value_t = mc_downloader::source::DEFAULT_COOLDOWN_SECS
-    )]
-    source_cooldown_secs: u64,
+    #[arg(long, global = true, value_name = "N")]
+    source_cooldown_secs: Option<u64>,
 
     /// 单个 zip 条目解压后的上限（字节；默认 2 GiB = 2147483648）
     #[arg(
@@ -335,8 +325,32 @@ async fn main() -> Result<()> {
     merged.opts.if_range = args.if_range;
     merged.opts.require_sha1 = args.require_sha1;
     // 源熔断参数只走命令行：它们是"这次下载的策略"，不是机器级默认值。
-    merged.opts.source_probe_threshold = args.source_probe_threshold;
-    merged.opts.source_cooldown_secs = args.source_cooldown_secs;
+    let source_probe_threshold = args
+        .source_probe_threshold
+        .unwrap_or(dflt.source_probe_threshold);
+    let source_cooldown_secs = args
+        .source_cooldown_secs
+        .unwrap_or(dflt.source_cooldown_secs);
+    merged.opts.source_probe_threshold = source_probe_threshold;
+    merged.opts.source_cooldown_secs = source_cooldown_secs;
+    merged.rows.push((
+        "source_probe_threshold",
+        source_probe_threshold.to_string(),
+        if args.source_probe_threshold.is_some() {
+            "cli"
+        } else {
+            "default"
+        },
+    ));
+    merged.rows.push((
+        "source_cooldown_secs",
+        source_cooldown_secs.to_string(),
+        if args.source_cooldown_secs.is_some() {
+            "cli"
+        } else {
+            "default"
+        },
+    ));
     // 写序也按本次目标盘决定，所以只做命令行覆盖；不写进用户级配置。
     merged.opts.write_order = args.write_order.map(Into::into).unwrap_or_default();
     merged.opts.write_queue = args
