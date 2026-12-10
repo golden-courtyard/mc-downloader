@@ -23,7 +23,7 @@ hex = "0.4"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 futures = "0.3"
-toml = "0.8"
+toml = "1"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [profile.release]
