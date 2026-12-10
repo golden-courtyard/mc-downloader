@@ -26,20 +26,41 @@ pub async fn run(jobs: &[Job], root: &Path, opts: &DownloadOpts) -> Result<()> {
         }
         None => Progress::new(total_bytes),
     };
-    let reporter = pg.spawn_reporter();
+    let json_progress = crate::progress::json_progress_enabled();
+    // JSON 模式必须按 job 分任务输出；默认模式仍共用原来的汇总 Progress，
+    // 保证人类可读行、节奏与文案逐字不变。
+    let task_progress: Vec<Arc<Progress>> = if json_progress {
+        jobs.iter()
+            .map(|job| Progress::new_task(job.size.bytes().unwrap_or(0), &pg))
+            .collect()
+    } else {
+        vec![pg.clone(); jobs.len()]
+    };
+    let mut reporters = Vec::with_capacity(if json_progress { jobs.len().max(1) } else { 1 });
+    if json_progress {
+        for (task, progress) in task_progress.iter().enumerate() {
+            reporters.push(progress.spawn_reporter(task));
+        }
+    } else {
+        reporters.push(pg.spawn_reporter(0));
+    }
 
     let total = jobs.len();
-    let stream = stream::iter(jobs.iter().cloned().map(|job| {
+    let stream = stream::iter(jobs.iter().cloned().enumerate().map(|(task, job)| {
         let client = client.clone();
         let root = root.to_path_buf();
-        let pg = pg.clone();
+        let pg = task_progress[task].clone();
         let opts = opts.clone();
         async move {
             // 路径非法是**确定性**失败：重试三次只会把 1+2+4 秒白等一遍，还会把
             // 「拒绝整条任务」做成「先拒三次再拒」。所以在进重试环之前先判一次。
-            crate::pathsafe::under_root(&root, Path::new(&job.path))
-                .with_context(|| format!("目标路径不安全，拒绝落盘: {}（不重试）", job.path))?;
-            one_with_retry(&client, &job, &root, &opts, &pg).await
+            let checked = crate::pathsafe::under_root(&root, Path::new(&job.path))
+                .with_context(|| format!("目标路径不安全，拒绝落盘: {}（不重试）", job.path));
+            let result = match checked {
+                Ok(_) => one_with_retry(&client, &job, &root, &opts, &pg).await,
+                Err(error) => Err(error),
+            };
+            (task, result)
         }
     }))
     .buffer_unordered(opts.concurrency.max(1));
@@ -50,9 +71,12 @@ pub async fn run(jobs: &[Job], root: &Path, opts: &DownloadOpts) -> Result<()> {
     let mut cached = 0usize;
 
     let mut failed: Vec<String> = Vec::new();
-    while let Some(r) = stream.next().await {
-        match r {
+    while let Some((task, result)) = stream.next().await {
+        match result {
             Ok((path, was_cached)) => {
+                if json_progress {
+                    task_progress[task].finish(task);
+                }
                 done += 1;
                 if was_cached {
                     cached += 1;
@@ -61,20 +85,30 @@ pub async fn run(jobs: &[Job], root: &Path, opts: &DownloadOpts) -> Result<()> {
                 }
             }
             Err(e) if opts.continue_on_error => {
+                if json_progress {
+                    task_progress[task].fail(task);
+                }
                 // 记下来继续；最后统一报，不在这里打印（并发下会串行刷屏）
                 failed.push(format!("{e:#}"));
             }
             Err(e) => {
+                if json_progress {
+                    task_progress[task].fail(task);
+                }
                 // 早退也要停掉进度线程：否则它在同一屏上打「完成」，紧跟着的
                 // 「下载中断」就自相矛盾（实测：http_semantics 的 lying-large 用例
                 // 会打印 `[ 10.0 MB / 10.0 MB ] 完成` 然后报超时中断）。
-                reporter.abort();
+                for reporter in reporters {
+                    reporter.abort();
+                }
                 return Err(e).with_context(|| "下载中断");
             }
         }
     }
 
-    reporter.abort();
+    for reporter in reporters {
+        reporter.abort();
+    }
 
     println!(
         "[*] 新下载 {} 个，已存在 {} 个",

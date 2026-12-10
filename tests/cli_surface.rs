@@ -41,6 +41,7 @@ fn every_global_flag_is_still_documented() {
         "--config",
         "--print-config",
         "--no-motw",
+        "--json-progress",
     ] {
         assert!(
             h.contains(flag),

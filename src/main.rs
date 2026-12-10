@@ -65,6 +65,13 @@ struct Args {
     #[arg(long = "no-motw", global = true)]
     no_motw: bool,
 
+    /// 进度改为向 stdout 逐行输出 JSON（v/task/done/total/speed/eta/state）
+    ///
+    /// 默认的人类可读进度行不变；开启后不再输出人类进度行。JSON 数值是原始字节，
+    /// 不做 KB/MB 舍入。错误仍然走 stderr。
+    #[arg(long, global = true)]
+    json_progress: bool,
+
     /// 分片请求带 `If-Range`（默认关；只在同一个源内生效，见 #7 的讨论）
     #[arg(long = "if-range", global = true)]
     if_range: bool,
@@ -271,6 +278,10 @@ async fn main() -> Result<()> {
         // 非 verify 子命令原样放回，后续配置加载与分派逻辑保持原行为。
         other => args.cmd = other,
     }
+
+    // 只影响展示的进程级开关。放到配置加载前，所有会创建 Progress 的子命令
+    // 都走同一个值；`--print-config` 不创建 reporter，因此不会产生额外输出。
+    progress::set_json_progress(args.json_progress);
 
     // zip 炸弹闸门走 CLI：解压路径在库里的 blocking 代码中，启动时一次性设置，
     // 保证 `pack` 子命令与 `run` 脚本里的 pack 任务使用同一组额度。
