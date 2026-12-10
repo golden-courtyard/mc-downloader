@@ -133,6 +133,7 @@ mc-downloader pack "xxx.mrpack" -d "D:/Games/.minecraft"
 | **协议层五项（#10）** | 完成（2026-11-23）：未经请求的压缩 ⇒ 拒绝且未落盘；`--require-sha1`；302 换对象无跨对象拼接；slowloris 实测曾挂 7 分钟 ⇒ 新增停滞检测后 10.0 s 内失败，4 MiB 正常下载无误杀 |
 | **分片写入页对齐（#5）** | 注意：**结构对 + 本机实下**：单测断言片起点与片长都是 4096 的倍数；96 MiB / `--piece-conns 7` 实下输出「8 片 · 片大小 14376960 字节」（= 3510×4096），成品与 `curl` 独立取回 **SHA1 一致**。真机 I/O 证据（改前 8 个写偏移里 7 个不对齐 → 改后 8/8 对齐）见 `docs/reports/quant-report-20261122.md` 的 E3 |
 | **慢源 half-open 回归探测** | 结构对 + 单测：`Closed / Open / HalfOpen`、单探测权、epoch 隔离旧请求、守卫 Drop 释放与 HTTP 截断响应只记一次失败均有单测；另做本机端口先关后开冒烟，日志为 `Closed -> Open -> HalfOpen -> Closed`。**尚未做真实间歇故障的长时验证**，默认阈值/冷却也待 issue #32 实测 |
+| **多源份额分配（#19）** | 完成：`--source-share auto` 在本机 3:1:1 聚合限速下为 10/3/3 片 = **62.5/18.75/18.75%**（目标 60/20/20，最大偏差 2.5 个百分点）；256 MiB 墙钟 **53.38 / 53.40s**（两次）、总吞吐 **4.80 MiB/s**（聚合上限 5.00 MiB/s 的 **95.9%**）。`off` 对照逐字复现改动前 18.75/62.5/18.75、1.60 MiB/s（32%）。证据 `scripts/quant/raw/e9b-source-share-20261211.csv`、`e9b-source-share-20261211-rep4.csv` 与 `e9b-source-share-off-20261211.csv` |
 
 > 注意：这张表**区分「结构对」和「真的能跑」**。只有标「实测」的那条是人工确认过的；
 > 其余是文件级比对 —— **结构一致不等于能启动**。
@@ -148,6 +149,7 @@ mc-downloader pack "xxx.mrpack" -d "D:/Games/.minecraft"
 | `--config <路径>` | 指定配置文件；不给则按平台配置目录找（`--print-config` 会告诉你读的是哪个） |
 | `--conns` / `--jobs` | `--piece-conns` / `--concurrency` 的别名 |
 | `--if-range` | 分片带 `If-Range`：远端中途被换时**当场降级重下**（默认关，见 `docs/user/usage.md`） |
+| `--source-share` | 多源份额分配：`auto`（默认）按实测容量与在飞负载分配；`off` 逐字回到改动前的 EWMA 取最大行为，用于对照 |
 | `--require-sha1` | 没有校验和的文件**拒绝下载**（默认关） |
 | `--no-content-disposition` | 不读服务器给的文件名，严格按 URL 决定落点 |
 | `--no-motw` | 不给 `.exe`/`.dll` 打 Mark-of-the-Web（Windows；默认会打） |
@@ -255,8 +257,9 @@ GitHub release :   25–92 KB/s
   **只有 `.part` 没有状态文件时从头下**（稀疏文件的空洞读出来是 0，宁可重下不拼坏文件）
 - **逐文件 SHA1 校验**：Modrinth / 原版 manifest / CurseForge 都提供哈希；
   内容被篡改一个字节会被发现并重下（用变异测试验过）
-- **多源按实测吞吐分配**：`mirrors` 给多个源，`SourcePool` 用 EWMA（`ewma_bps` + `fail_streak`）
-  挑最快的分片 —— **不是"主源挂了才换"**
+- **多源按实测吞吐分配**：`mirrors` 给多个源，`SourcePool` 在读流过程中按字节增量更新 EWMA，
+  并用「单源聚合容量 + 在飞份额 + 硬上界」分片 —— **不是"主源挂了才换"**；`--source-share off`
+  可回到改动前的选源行为做对照
 - **全局限速**：`--max-speed 5M`，令牌桶，限的是**总带宽**而非每连接
 - **批量 URL 列表**：`urls_file = "list.txt"`，对齐 aria2 的 `-i` 格式
   （选项行会跳过并计数）；**一个失败不中断**，最后统一报失败项 + 退出码非 0
