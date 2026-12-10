@@ -83,7 +83,7 @@ jobs:
             echo "（每个键指到哪一层见 docs/user/sources.md）。只想下单个文件用 \`fetch\`，不需要源。";
             echo; echo "---"; echo; cat notes.md; } > body.md
           head -c 400 body.md; echo
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: ${{ github.event.inputs.tag || github.ref_name }}
