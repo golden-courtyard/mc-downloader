@@ -105,7 +105,6 @@ struct OutputSpec {
 struct ResumeStore {
     path: PathBuf,
     data: ResumeFile,
-    active: BTreeSet<String>,
     write_warned: bool,
     dirty: bool,
     completed_since_flush: usize,
@@ -113,12 +112,12 @@ struct ResumeStore {
 }
 
 impl ResumeStore {
-    fn load(path: &Path, active: BTreeSet<String>) -> Self {
+    fn load(path: &Path, active: &BTreeSet<String>) -> Self {
         Self::load_at(path, active, Instant::now())
     }
 
-    fn load_at(path: &Path, active: BTreeSet<String>, now: Instant) -> Self {
-        let data = match load_resume_file(path) {
+    fn load_at(path: &Path, active: &BTreeSet<String>, now: Instant) -> Self {
+        let mut data = match load_resume_file(path) {
             Ok(data) => data,
             Err(e) => {
                 eprintln!(
@@ -128,10 +127,12 @@ impl ResumeStore {
                 ResumeFile::default()
             }
         };
+        // `active` 在一次 run 内固定，只需在加载时剪一次。旧实现每完成一个
+        // 任务都 clone 整个集合并扫描记录，1000 任务时是 O(n²) 的无谓开销。
+        data.tasks.retain(|id, _| active.contains(id));
         Self {
             path: path.to_path_buf(),
             data,
-            active,
             write_warned: false,
             dirty: false,
             completed_since_flush: 0,
@@ -148,8 +149,6 @@ impl ResumeStore {
         if outputs.is_empty() {
             return;
         }
-        let active = self.active.clone();
-        self.data.tasks.retain(|id, _| active.contains(id));
         self.data.tasks.insert(identity, ResumeTask { outputs });
         self.dirty = true;
         self.completed_since_flush = self.completed_since_flush.saturating_add(1);
@@ -585,7 +584,7 @@ pub async fn execute_with_options(
                 .enumerate()
                 .map(|(index, task)| task_identity(index, task))
                 .collect();
-            Arc::new(Mutex::new(ResumeStore::load(path, active)))
+            Arc::new(Mutex::new(ResumeStore::load(path, &active)))
         })
     } else {
         None
@@ -919,7 +918,10 @@ async fn run_one_task(
                     Some(s) => Some(*s),
                     None => {
                         let resp = client.head(url).send().await?;
-                        download::header_content_length(&resp)
+                        let size = download::header_content_length(&resp);
+                        // 显式走完 HEAD 的空 body，确保连接立刻归还连接池。
+                        resp.bytes().await?;
+                        size
                     }
                 };
                 // 与 `fetch` 共用同一份推导（审查 A2）：不剥 query / 不 percent-decode 的旧实现在这里
@@ -1092,6 +1094,125 @@ mod resume_tests {
         }
     }
 
+    fn generic_task_named(dir: &Path, url: &str, name: &str) -> TaskSpec {
+        let mut task = generic_task(dir, url);
+        if let TaskSpec::Generic {
+            name: task_name, ..
+        } = &mut task
+        {
+            *task_name = Some(name.to_string());
+        }
+        task
+    }
+
+    fn resume_identity(i: usize) -> String {
+        format!("{i:016x}")
+    }
+
+    fn one_byte_output(i: usize) -> Vec<ResumeOutput> {
+        vec![ResumeOutput {
+            out: format!("f{i}.bin"),
+            bytes: 1,
+            sha1: None,
+            sha256: None,
+        }]
+    }
+
+    fn active_identities(n: usize) -> BTreeSet<String> {
+        (0..n).map(resume_identity).collect()
+    }
+
+    /// 极简 keep-alive HTTP 服务器：返回 URL、接受连接数、已服务请求数。
+    fn serve_keep_alive(
+        expected_requests: usize,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定 keep-alive 测试服务器");
+        listener.set_nonblocking(true).expect("设置非阻塞 accept");
+        let addr = listener.local_addr().expect("读取 keep-alive 服务器地址");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let accepted_for_thread = Arc::clone(&accepted);
+        let served_for_thread = Arc::clone(&served);
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while served_for_thread.load(AtomicOrdering::SeqCst) < expected_requests
+                && Instant::now() < deadline
+            {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted_for_thread.fetch_add(1, AtomicOrdering::SeqCst);
+                        let served = Arc::clone(&served_for_thread);
+                        std::thread::spawn(move || serve_keep_alive_conn(stream, &served));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), accepted, served)
+    }
+
+    fn serve_keep_alive_conn(
+        mut stream: std::net::TcpStream,
+        served: &Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        // 非阻塞 listener 在 Windows 上可能把该标志传给 accepted socket；
+        // handler 必须用阻塞 read，否则首包还没到就会 WouldBlock 并关连接。
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut request = [0u8; 4096];
+        while served.load(AtomicOrdering::SeqCst) < 2 {
+            match stream.read(&mut request) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    served.fetch_add(1, AtomicOrdering::SeqCst);
+                    if stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nabc",
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 只处理一次 GET 的最小 HTTP 服务器；用于验证真实退出路径的 flush。
+    async fn serve_body_once(body: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定测试服务器");
+        let addr = listener.local_addr().expect("读取测试服务器地址");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("接受一次连接");
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).await.expect("读取请求头");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.expect("写响应头");
+            stream.write_all(body).await.expect("写响应体");
+        });
+        format!("http://{addr}/a.bin")
+    }
+
     fn fast_opts() -> DownloadOpts {
         DownloadOpts {
             retries: 0,
@@ -1133,6 +1254,232 @@ mod resume_tests {
             },
         )
         .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_batch_reuses_one_http_client_connection() {
+        let dir = temp_dir("shared-client");
+        let (base, accepted, served) = serve_keep_alive(2);
+        let tasks = vec![
+            generic_task_named(&dir, &format!("{base}/a.bin"), "a.bin"),
+            generic_task_named(&dir, &format!("{base}/b.bin"), "b.bin"),
+        ];
+        let opts = fast_opts();
+        let src = SourceSettings::default();
+        let summary = SummaryConfig::disabled_at(dir.join("summary.json"));
+        let result = execute_with_options(
+            &tasks,
+            RunOptions {
+                parallel: false,
+                continue_on_error: false,
+                opts: &opts,
+                src_cfg: &src,
+                cfg_path: None,
+                summary_cfg: &summary,
+                resume: ResumeMode::Off,
+                resume_path: None,
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "两个任务都应下载成功: {result:?}");
+        for _ in 0..100 {
+            if served.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // 给可能发生的第二次 accept 一点时间；若每个 task 各建客户端，这里会是 2。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "同一批次的两个任务应复用同一个 keep-alive 连接"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_load_prunes_inactive_records_once() {
+        let dir = temp_dir("prune-at-load");
+        let path = dir.join("jobs.toml.resume.json");
+        let mut data = ResumeFile::default();
+        for i in 0..2 {
+            data.tasks.insert(
+                resume_identity(i),
+                ResumeTask {
+                    outputs: one_byte_output(i),
+                },
+            );
+        }
+        atomic_write(&path, &serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        let active = BTreeSet::from([resume_identity(1)]);
+        let store = ResumeStore::load_at(&path, &active, Instant::now());
+        assert_eq!(store.data.tasks.len(), 1);
+        assert!(store.data.tasks.contains_key(&resume_identity(1)));
+        assert!(!store.data.tasks.contains_key(&resume_identity(0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_batch_flushes_on_32nd_completion() {
+        let dir = temp_dir("batch-count");
+        let path = dir.join("jobs.toml.resume.json");
+        let now = Instant::now();
+        let mut store = ResumeStore::load_at(&path, &active_identities(40), now);
+
+        for i in 0..31 {
+            store.record_completed_at(
+                resume_identity(i),
+                one_byte_output(i),
+                now + Duration::from_millis(i as u64),
+            );
+        }
+        assert!(!path.exists(), "31 条完成标记不应提前落盘");
+        assert_eq!(store.completed_since_flush, 31);
+
+        store.record_completed_at(
+            resume_identity(31),
+            one_byte_output(31),
+            now + Duration::from_millis(31),
+        );
+        let loaded = load_resume_file(&path).expect("第 32 条完成时必须落盘");
+        assert_eq!(loaded.tasks.len(), 32);
+        assert_eq!(store.completed_since_flush, 0);
+        assert!(!store.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_batch_flushes_after_250ms_ticker_window() {
+        let dir = temp_dir("batch-time");
+        let path = dir.join("jobs.toml.resume.json");
+        let now = Instant::now();
+        let mut store = ResumeStore::load_at(&path, &active_identities(40), now);
+
+        for i in 0..24 {
+            store.record_completed_at(
+                resume_identity(i),
+                one_byte_output(i),
+                now + Duration::from_millis(10 * i as u64),
+            );
+        }
+        assert!(!path.exists(), "未满 32 条且未到 250 ms 时不应落盘");
+
+        store.flush_if_due(now + RESUME_FLUSH_INTERVAL);
+        let loaded = load_resume_file(&path).expect("250 ms ticker 到期必须落盘");
+        assert_eq!(loaded.tasks.len(), 24);
+        assert_eq!(store.completed_since_flush, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exit_flushes_pending_resume_marker() {
+        let dir = temp_dir("exit-flush");
+        let url = serve_body_once(b"abc").await;
+        let task = generic_task(&dir, &url);
+        let resume_path = dir.join("jobs.toml.resume.json");
+
+        let result = run_with_resume(&task, &resume_path, ResumeMode::Auto).await;
+        assert!(result.is_ok(), "单任务下载应成功: {result:?}");
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"abc");
+
+        let loaded =
+            load_resume_file(&resume_path).expect("只有一个完成项时也必须由退出 flush 写入记录");
+        assert_eq!(loaded.tasks.len(), 1);
+        assert!(loaded.tasks.contains_key(&task_identity(0, &task)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failure_return_flushes_completed_markers() {
+        let dir = temp_dir("failure-flush");
+        let url = serve_body_once(b"abc").await;
+        let tasks = [
+            generic_task_named(&dir, &url, "a.bin"),
+            generic_task_named(&dir, "http://127.0.0.1:9/b.bin", "b.bin"),
+        ];
+        let resume_path = dir.join("jobs.toml.resume.json");
+        let opts = fast_opts();
+        let src = SourceSettings::default();
+        let summary = SummaryConfig::disabled_at(dir.join("summary.json"));
+        let result = execute_with_options(
+            &tasks,
+            RunOptions {
+                parallel: false,
+                continue_on_error: false,
+                opts: &opts,
+                src_cfg: &src,
+                cfg_path: None,
+                summary_cfg: &summary,
+                resume: ResumeMode::Auto,
+                resume_path: Some(&resume_path),
+            },
+        )
+        .await;
+        assert!(result.is_err(), "第二个任务必须失败");
+        let loaded = load_resume_file(&resume_path).expect("失败返回前也必须 flush 已成功的第一项");
+        assert_eq!(loaded.tasks.len(), 1);
+        assert!(loaded.tasks.contains_key(&task_identity(0, &tasks[0])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn crash_loses_only_unflushed_markers_never_false_completions() {
+        let dir = temp_dir("crash-window");
+        for i in 0..3 {
+            std::fs::write(dir.join(format!("f{i}.bin")), b"x").unwrap();
+        }
+        let path = dir.join("jobs.toml.resume.json");
+        let active = active_identities(3);
+        let now = Instant::now();
+        let mut store = ResumeStore::load_at(&path, &active, now);
+
+        store.record_completed_at(resume_identity(0), one_byte_output(0), now);
+        store.flush_at(now + Duration::from_millis(1));
+        store.record_completed_at(
+            resume_identity(1),
+            one_byte_output(1),
+            now + Duration::from_millis(2),
+        );
+        store.flush_at(now + Duration::from_millis(3));
+        store.record_completed_at(
+            resume_identity(2),
+            one_byte_output(2),
+            now + Duration::from_millis(4),
+        );
+        assert!(store.dirty);
+        drop(store); // 模拟进程在退出 flush 前被杀。
+
+        let loaded = ResumeStore::load_at(&path, &active, now + Duration::from_millis(5));
+        assert_eq!(loaded.data.tasks.len(), 2);
+        assert!(
+            resume_task_complete(&dir, loaded.data.tasks.get(&resume_identity(0)).unwrap()).await
+        );
+        assert!(
+            resume_task_complete(&dir, loaded.data.tasks.get(&resume_identity(1)).unwrap()).await
+        );
+        assert!(
+            !loaded.data.tasks.contains_key(&resume_identity(2)),
+            "未落盘的完成任务没有标记，重跑必须重新执行，不能误跳"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn corrupt_record_is_empty_run_and_rewritten() {
+        let dir = temp_dir("corrupt-full-run");
+        let url = serve_body_once(b"abc").await;
+        let task = generic_task(&dir, &url);
+        let resume_path = dir.join("jobs.toml.resume.json");
+        std::fs::write(&resume_path, b"{not-json").unwrap();
+
+        let result = run_with_resume(&task, &resume_path, ResumeMode::Auto).await;
+        assert!(result.is_ok(), "损坏记录不能让整批下载失败: {result:?}");
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"abc");
+        let loaded = load_resume_file(&resume_path).expect("全量跑完后应重写合法记录");
+        assert_eq!(loaded.tasks.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
