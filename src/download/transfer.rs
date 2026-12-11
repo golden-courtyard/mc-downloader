@@ -15,8 +15,23 @@ use super::{
 };
 
 pub async fn run(jobs: &[Job], root: &Path, opts: &DownloadOpts) -> Result<()> {
-    let _summary_timer = crate::summary::TransferTimer::start();
     let client = client(opts)?;
+    run_with_client(jobs, root, opts, &client).await
+}
+
+/// 使用调用方提供的客户端运行一批文件。
+///
+/// 连接池、DNS 与 TLS 会话都属于 `reqwest::Client`，所以同一批独立 URL 共用它
+/// 才能真正复用连接。`opts` 仍控制并发、重试、分片、停滞检测与限速；调用方必须保证
+/// 传入客户端的代理与 client 级超时和 `opts` 的批次级设置一致。单文件 `fetch`
+/// 继续走 [`run`]，由后者自行构造客户端。
+pub async fn run_with_client(
+    jobs: &[Job],
+    root: &Path,
+    opts: &DownloadOpts,
+    client: &reqwest::Client,
+) -> Result<()> {
+    let _summary_timer = crate::summary::TransferTimer::start();
 
     let total_bytes: u64 = jobs.iter().filter_map(|j| j.size.bytes()).sum();
     let pg = match opts.max_speed {

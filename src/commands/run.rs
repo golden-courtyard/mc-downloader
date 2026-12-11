@@ -542,7 +542,13 @@ pub async fn execute_with_options(
     } else {
         None
     };
-    let result = execute_inner(tasks, &options, resume_store).await;
+    // 一次 run 的所有任务共用同一连接池。`client()` 只读取批次级的 proxy 与
+    // timeout_secs；重试、限速、并发、分片等逐任务参数不参与客户端构造。
+    // 逐任务 timeout 仍用于停滞检测，但 TLS/建连/读超时统一按批次级设置。
+    let result = match download::client(options.opts) {
+        Ok(client) => execute_inner(tasks, &options, resume_store, &client).await,
+        Err(e) => Err(e),
+    };
     let total_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
     // 失败也要写：ok=false + error_class 才是"事后能回答哪类错误多"的前提。
@@ -562,6 +568,7 @@ async fn execute_inner(
     tasks: &[config::TaskSpec],
     options: &RunOptions<'_>,
     resume_store: Option<Arc<Mutex<ResumeStore>>>,
+    client: &reqwest::Client,
 ) -> Result<()> {
     let total = tasks.len();
     // (第几个任务, 错误)；只在 continue_on_error 时收集
@@ -614,6 +621,7 @@ async fn execute_inner(
                     let result = run_one_task(
                         task,
                         &per,
+                        client,
                         options.src_cfg,
                         options.cfg_path,
                         resume_store.is_some(),
@@ -644,6 +652,7 @@ async fn execute_inner(
             let result = run_one_task(
                 task,
                 options.opts,
+                client,
                 options.src_cfg,
                 options.cfg_path,
                 resume_store.is_some(),
@@ -684,6 +693,7 @@ async fn execute_inner(
 async fn run_one_task(
     task: &config::TaskSpec,
     opts: &DownloadOpts,
+    client: &reqwest::Client,
     src_cfg: &SourceSettings,
     cfg_path: Option<&std::path::Path>,
     collect_resume_outputs: bool,
@@ -814,7 +824,7 @@ async fn run_one_task(
                     })
                     .collect();
                 // 批量独立文件：一个挂了不该拖累其余
-                download::run(&jobs, root, &download::batch_opts(opts)).await?;
+                download::run_with_client(&jobs, root, &download::batch_opts(opts), client).await?;
                 if collect_resume_outputs {
                     let specs: Vec<OutputSpec> = jobs
                         .iter()
@@ -831,7 +841,6 @@ async fn run_one_task(
             } else {
                 let url = url.as_ref().expect("校验已保证 url 或 urls_file 有一个");
                 println!("[generic] {url}");
-                let client = download::client(opts)?;
                 // 同 fetch：长度只决定分片与否；没有就走单流（chunked 也没问题）
                 let size = match size {
                     Some(s) => Some(*s),
@@ -857,7 +866,7 @@ async fn run_one_task(
                     sha1: job.sha1.clone(),
                     sha256: job.sha256.clone(),
                 };
-                download::run(std::slice::from_ref(&job), root, opts).await?;
+                download::run_with_client(std::slice::from_ref(&job), root, opts, client).await?;
                 if collect_resume_outputs {
                     collect_outputs_or_warn(root, &[spec])
                 } else {
