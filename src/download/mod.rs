@@ -503,9 +503,9 @@ mod tests {
     #[tokio::test]
     async fn classify_connection_refused() {
         let url = if cfg!(windows) {
-            "http://255.255.255.255:1/"
+            "https://255.255.255.255:1/"
         } else {
-            "http://127.0.0.1:1/"
+            "https://127.0.0.1:1/"
         };
         let c = reqwest::Client::builder()
             .no_proxy()
@@ -529,7 +529,7 @@ mod tests {
             .build()
             .expect("测试客户端应能构建");
         let err = c
-            .get("http://issue-24.invalid/")
+            .get("https://issue-24.invalid/")
             .send()
             .await
             .expect_err(".invalid 域名不应解析成功");
