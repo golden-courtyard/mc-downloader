@@ -72,6 +72,16 @@ enum SourcePhase {
     HalfOpen,
 }
 
+/// 一次源失败的类别。
+///
+/// 只有传输层失败会累计熔断计数；响应格式/长度等协议错误说明源返回了
+/// 不符合分片契约的内容，降 EWMA 即可，不能把整批分片都锁死。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFailure {
+    Transport,
+    Protocol,
+}
+
 /// 多源份额分配模式。
 ///
 /// - `Auto`：默认；未测源先探索一次，之后按 EWMA 份额 + 在飞负载选源；
@@ -643,15 +653,19 @@ impl SourcePool {
         }
     }
 
-    /// 记录一次失败：降权；连续失败到阈值进 `Open`；探测失败则退避翻倍。
+    /// 记录一次失败：始终降权；只有 `Transport` 失败参与熔断。
+    ///
+    /// 协议错误（片长/Content-Range/响应编码不符）不是「源连不上」，只降 EWMA；
+    /// 否则单源场景一次坏响应就会把唯一源关进 `Open`，后续分片被误报成无源可用。
+    /// 连续 `Transport` 失败到阈值进 `Open`；探测失败则退避翻倍。
     ///
     /// `epoch` 不匹配表示结果来自探测放行前的旧请求，必须整个忽略。
-    pub fn record_failure(&self, idx: usize, epoch: u64) {
-        self.record_failure_at(idx, epoch, Instant::now())
+    pub fn record_failure(&self, idx: usize, epoch: u64, kind: SourceFailure) {
+        self.record_failure_at(idx, epoch, kind, Instant::now())
     }
 
     /// `record_failure` 的可注入时钟版本（单测用）。
-    fn record_failure_at(&self, idx: usize, epoch: u64, now: Instant) {
+    fn record_failure_at(&self, idx: usize, epoch: u64, kind: SourceFailure, now: Instant) {
         let mut g = self.lock_sources();
         let Some(s) = g.get_mut(idx) else {
             return;
@@ -660,7 +674,6 @@ impl SourcePool {
             return;
         }
         s.measured = true;
-        s.fail_streak += 1;
         // `auto` 下「还没有任何真实样本」的源先把先验压到下限再惩罚；
         // 否则 8 MiB/s × 0.5 仍然会压过真实慢源。`off` 保留旧公式。
         s.ewma_bps = if self.share == SourceShare::Auto && !s.has_sample {
@@ -668,6 +681,13 @@ impl SourcePool {
         } else {
             (s.ewma_bps * FAIL_PENALTY).max(MIN_BPS)
         };
+
+        // 协议错误只说明这次响应不能用，不能据此推断连接不可达。
+        // 保留已有 fail_streak：下一条 Transport 失败仍应在此基础上累计。
+        if kind == SourceFailure::Protocol {
+            return;
+        }
+        s.fail_streak += 1;
 
         match s.phase {
             SourcePhase::Closed => {
@@ -848,7 +868,7 @@ mod tests {
         let p = pool_ewma_only();
         p.record_success(0, 0, 50 * 1048576, 1.0);
         for _ in 0..3 {
-            p.record_failure(0, 0);
+            p.record_failure(0, 0, SourceFailure::Transport);
         }
         // off 模式保留旧 EWMA 语义：a 被压下去后，b（初始 8 MiB/s）胜出
         assert_eq!(p.pick().idx(), 1);
@@ -858,7 +878,7 @@ mod tests {
     fn penalty_has_floor() {
         let p = pool_ewma_only();
         for _ in 0..50 {
-            p.record_failure(0, 0);
+            p.record_failure(0, 0, SourceFailure::Transport);
         }
         let snap = p.snapshot();
         assert!(snap[0].1 > 0.0, "吞吐下限不该归零");
@@ -868,7 +888,7 @@ mod tests {
     fn success_restores() {
         let p = pool_ewma_only();
         for _ in 0..5 {
-            p.record_failure(0, 0);
+            p.record_failure(0, 0, SourceFailure::Transport);
         }
         let low = p.snapshot()[0].1;
         for _ in 0..5 {
@@ -888,7 +908,7 @@ mod tests {
         assert_eq!(stats[0].bytes, 150);
         assert!(stats[0].ewma_bps > 0.0);
         // 失败只影响调度权重，不该冒充成功片
-        p.record_failure(0, 0);
+        p.record_failure(0, 0, SourceFailure::Transport);
         assert_eq!(p.stats()[0].pieces, 2);
     }
 
@@ -1113,10 +1133,10 @@ mod tests {
             Duration::from_secs(2),
         );
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         assert_eq!(phase(&p, 0), SourcePhase::Closed, "未到阈值不能熔断");
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         assert_eq!(
             phase(&p, 0),
             SourcePhase::Open {
@@ -1135,7 +1155,7 @@ mod tests {
             Duration::from_secs(2),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
 
         assert!(
             p.pick_excluding_at(&[], t0 + Duration::from_secs(1))
@@ -1173,7 +1193,7 @@ mod tests {
             Duration::from_secs(2),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         let pick = p
             .pick_excluding_at(&[], t0 + Duration::from_secs(2))
             .expect("到期后应放行探测");
@@ -1215,14 +1235,14 @@ mod tests {
             base,
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         let pick = p
             .pick_excluding_at(&[], t0 + base)
             .expect("到期后应放行探测");
         let (idx, probe_epoch) = (pick.idx(), pick.epoch());
         assert_eq!((idx, probe_epoch), (0, 1));
 
-        p.record_failure_at(idx, probe_epoch, t0 + base);
+        p.record_failure_at(idx, probe_epoch, SourceFailure::Transport, t0 + base);
         assert_eq!(backoff(&p, 0), Duration::from_secs(4), "失败后应翻倍");
         assert_eq!(
             phase(&p, 0),
@@ -1240,7 +1260,12 @@ mod tests {
             .expect("4s 后应重新放行探测");
         assert_eq!((pick.idx(), pick.epoch()), (0, 2));
 
-        p.record_failure_at(0, 2, t0 + base + Duration::from_secs(4));
+        p.record_failure_at(
+            0,
+            2,
+            SourceFailure::Transport,
+            t0 + base + Duration::from_secs(4),
+        );
         assert_eq!(backoff(&p, 0), Duration::from_secs(8), "第二次失败再翻倍");
     }
 
@@ -1253,11 +1278,11 @@ mod tests {
             Duration::from_secs(60),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         let t1 = t0 + Duration::from_secs(60);
         let pick = p.pick_excluding_at(&[], t1).expect("60s 到期应放行探测");
         assert_eq!((pick.idx(), pick.epoch()), (0, 1));
-        p.record_failure_at(0, 1, t1);
+        p.record_failure_at(0, 1, SourceFailure::Transport, t1);
         assert_eq!(backoff(&p, 0), Duration::from_secs(60), "翻倍后应封顶 60s");
     }
 
@@ -1273,7 +1298,7 @@ mod tests {
             Duration::from_secs(2),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         for _ in 0..6 {
             let pick = p
                 .pick_excluding_at(&[], t0 + Duration::from_secs(1))
@@ -1295,7 +1320,7 @@ mod tests {
             Duration::from_secs(2),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         let pick = p
             .pick_excluding_at(&[], t0 + Duration::from_secs(2))
             .expect("到期后应优先探测坏源");
@@ -1324,7 +1349,7 @@ mod tests {
             Duration::from_secs(2),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         let at = t0 + Duration::from_secs(2);
         let handles: Vec<_> = (0..8)
             .map(|_| {
@@ -1358,7 +1383,7 @@ mod tests {
             Duration::from_secs(2),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         let pick = p
             .pick_excluding_at(&[], t0 + Duration::from_secs(2))
             .expect("到期后应放行探测");
@@ -1375,7 +1400,12 @@ mod tests {
         assert_eq!(p.fail_streak_for_test(idx), 1, "旧成功不能改失败计数");
 
         // 真探测失败仍按 epoch=probe_epoch 生效，证明探测权没有被旧成功污染。
-        p.record_failure_at(idx, probe_epoch, t0 + Duration::from_secs(3));
+        p.record_failure_at(
+            idx,
+            probe_epoch,
+            SourceFailure::Transport,
+            t0 + Duration::from_secs(3),
+        );
         assert_eq!(backoff(&p, idx), Duration::from_secs(4));
     }
 
@@ -1388,14 +1418,19 @@ mod tests {
             Duration::from_secs(2),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         let pick = p
             .pick_excluding_at(&[], t0 + Duration::from_secs(2))
             .expect("到期后应放行探测");
         let (idx, probe_epoch) = (pick.idx(), pick.epoch());
 
         // epoch 0 的迟到失败不能推进状态机，也不能消耗探测权。
-        p.record_failure_at(idx, 0, t0 + Duration::from_secs(3));
+        p.record_failure_at(
+            idx,
+            0,
+            SourceFailure::Transport,
+            t0 + Duration::from_secs(3),
+        );
 
         assert_eq!(phase(&p, idx), SourcePhase::HalfOpen, "旧失败不能重开熔断");
         assert!(probe_in_flight(&p, idx), "旧失败不能释放探测权");
@@ -1406,7 +1441,12 @@ mod tests {
         );
         assert_eq!(p.fail_streak_for_test(idx), 1, "旧失败不能增加失败计数");
 
-        p.record_failure_at(idx, probe_epoch, t0 + Duration::from_secs(3));
+        p.record_failure_at(
+            idx,
+            probe_epoch,
+            SourceFailure::Transport,
+            t0 + Duration::from_secs(3),
+        );
         assert_eq!(
             phase(&p, idx),
             SourcePhase::Open {
@@ -1426,7 +1466,7 @@ mod tests {
             Duration::from_secs(2),
         ));
         let t0 = Instant::now();
-        p.record_failure_at(0, 0, t0);
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
         let pick = p
             .pick_excluding_at(&[], t0 + Duration::from_secs(2))
             .expect("到期后应放行探测");
