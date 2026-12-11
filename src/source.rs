@@ -381,6 +381,15 @@ impl SourcePool {
             SourceShare::Off => Self::pick_closed_legacy(&g, start, skip),
             SourceShare::Auto => Self::pick_closed_shared(&g, start, skip),
         };
+        // 正常路径一个都挑不到时，不能把「全都暂时熔断」直接升级成
+        // 「没有可用源」：单源阈值 1 下一次失败就会让整个文件死掉。
+        // 此时临时借出冷却最早结束的 Open 源；它仍是 Open，这次结果不会
+        // 冒充 HalfOpen 探测，下一次 pick 仍会优先走正常恢复路径。
+        let chosen = chosen.or_else(|| {
+            let i = Self::pick_open_fallback(&g, skip)?;
+            eprintln!("[!] 所有源都在熔断中，临时放行最早恢复的源（{}）", g[i].url);
+            Some(i)
+        });
         chosen.map(|i| {
             Self::begin_inflight(&mut g[i]);
             g[i].measured = true;
@@ -390,6 +399,21 @@ impl SourcePool {
                 epoch: g[i].epoch,
             }
         })
+    }
+
+    /// 全池都在熔断时的兜底：从未被 `skip` 的 `Open` 源里取冷却最早结束者。
+    ///
+    /// 只借用一次，不迁移状态。这样它既不会永久绕过熔断，也不会让单源场景
+    /// 因为一次失败而把剩余分片全部判成 `SourcesExhausted`。
+    fn pick_open_fallback(g: &[SourceState], skip: &[usize]) -> Option<usize> {
+        g.iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s.phase {
+                SourcePhase::Open { until } if !skip.contains(&i) => Some((i, until)),
+                _ => None,
+            })
+            .min_by_key(|&(i, until)| (until, i))
+            .map(|(i, _)| i)
     }
 
     /// 改动前的选源路径：扫完一整圈，取遇到的第一个严格最大值。
@@ -1157,17 +1181,18 @@ mod tests {
         let t0 = Instant::now();
         p.record_failure_at(0, 0, SourceFailure::Transport, t0);
 
-        assert!(
-            p.pick_excluding_at(&[], t0 + Duration::from_secs(1))
-                .is_none(),
-            "冷却中不该放行"
-        );
+        let fallback = p
+            .pick_excluding_at(&[], t0 + Duration::from_secs(1))
+            .expect("全池熔断时应临时借出最早恢复的源");
+        assert_eq!((fallback.idx(), fallback.epoch()), (0, 0));
         assert_eq!(
             phase(&p, 0),
             SourcePhase::Open {
                 until: t0 + Duration::from_secs(2)
-            }
+            },
+            "兜底借用不能提前迁移成 HalfOpen"
         );
+        drop(fallback);
         let pick = p
             .pick_excluding_at(&[], t0 + Duration::from_secs(2))
             .expect("到期后放行一个探测");
@@ -1250,11 +1275,18 @@ mod tests {
                 until: t0 + base + Duration::from_secs(4)
             }
         );
-        assert!(
-            p.pick_excluding_at(&[], t0 + base + Duration::from_secs(3))
-                .is_none(),
-            "翻倍后 4s 内不放行"
+        let fallback = p
+            .pick_excluding_at(&[], t0 + base + Duration::from_secs(3))
+            .expect("全池熔断时应临时借出最早恢复的源");
+        assert_eq!((fallback.idx(), fallback.epoch()), (0, 1));
+        assert_eq!(
+            phase(&p, 0),
+            SourcePhase::Open {
+                until: t0 + base + Duration::from_secs(4)
+            },
+            "兜底借用不能把退避时间改回去"
         );
+        drop(fallback);
         let pick = p
             .pick_excluding_at(&[], t0 + base + Duration::from_secs(4))
             .expect("4s 后应重新放行探测");
