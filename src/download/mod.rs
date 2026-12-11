@@ -11,7 +11,7 @@ mod piece;
 mod split;
 mod transfer;
 
-pub use transfer::run;
+pub use transfer::{run, run_with_client};
 
 /// 默认：同时下载的文件数
 pub const DEFAULT_CONCURRENCY: usize = 16;
