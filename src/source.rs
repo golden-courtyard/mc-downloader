@@ -1170,6 +1170,106 @@ mod tests {
         );
     }
 
+    #[test]
+    fn protocol_failure_penalizes_ewma_without_opening_breaker() {
+        let p = Arc::new(SourcePool::with_config(
+            &["https://a.example/f".to_string()],
+            1,
+            Duration::from_secs(2),
+        ));
+        let t0 = Instant::now();
+        let before = p.snapshot()[0].1;
+
+        p.record_failure_at(0, 0, SourceFailure::Protocol, t0);
+
+        assert_eq!(phase(&p, 0), SourcePhase::Closed, "协议错误不能触发熔断");
+        assert_eq!(p.fail_streak_for_test(0), 0, "协议错误不能累计连续失败");
+        assert!(p.snapshot()[0].1 < before, "协议错误仍应降低 EWMA");
+        let pick = p
+            .pick_excluding_at(&[], t0)
+            .expect("源仍处于 Closed，应能继续服务其它分片");
+        assert_eq!((pick.idx(), pick.epoch()), (0, 0));
+    }
+
+    #[test]
+    fn transport_failure_opens_breaker_at_threshold() {
+        let p = SourcePool::with_config(
+            &["https://a.example/f".to_string()],
+            1,
+            Duration::from_secs(2),
+        );
+        let t0 = Instant::now();
+
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
+
+        assert_eq!(p.fail_streak_for_test(0), 1);
+        assert_eq!(
+            phase(&p, 0),
+            SourcePhase::Open {
+                until: t0 + Duration::from_secs(2)
+            },
+            "Transport 失败到阈值必须触发熔断"
+        );
+    }
+
+    #[test]
+    fn all_open_fallback_picks_earliest_recovery() {
+        let p = Arc::new(SourcePool::with_config(
+            &[
+                "https://a.example/f".to_string(),
+                "https://b.example/f".to_string(),
+                "https://c.example/f".to_string(),
+            ],
+            1,
+            Duration::from_secs(10),
+        ));
+        let t0 = Instant::now();
+        // b 最早恢复，a 最晚；兜底不能按下标默认挑 0。
+        p.record_failure_at(1, 0, SourceFailure::Transport, t0);
+        p.record_failure_at(2, 0, SourceFailure::Transport, t0 + Duration::from_secs(1));
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0 + Duration::from_secs(2));
+
+        let pick = p
+            .pick_excluding_at(&[], t0 + Duration::from_secs(3))
+            .expect("全池 Open 时应临时放行最早恢复的源");
+        assert_eq!((pick.idx(), pick.epoch()), (1, 0));
+        assert_eq!(
+            phase(&p, 1),
+            SourcePhase::Open {
+                until: t0 + Duration::from_secs(10)
+            },
+            "兜底借用不能迁移 Open 状态"
+        );
+    }
+
+    #[test]
+    fn all_open_fallback_respects_skip() {
+        let p = Arc::new(SourcePool::with_config(
+            &[
+                "https://a.example/f".to_string(),
+                "https://b.example/f".to_string(),
+                "https://c.example/f".to_string(),
+            ],
+            1,
+            Duration::from_secs(10),
+        ));
+        let t0 = Instant::now();
+        p.record_failure_at(0, 0, SourceFailure::Transport, t0);
+        p.record_failure_at(1, 0, SourceFailure::Transport, t0 + Duration::from_secs(1));
+        p.record_failure_at(2, 0, SourceFailure::Transport, t0 + Duration::from_secs(2));
+
+        let pick = p
+            .pick_excluding_at(&[0], t0 + Duration::from_secs(3))
+            .expect("最早源被 skip 后应放行次早源");
+        assert_eq!(pick.idx(), 1, "兜底也必须尊重 skip");
+        drop(pick);
+        assert!(
+            p.pick_excluding_at(&[0, 1, 2], t0 + Duration::from_secs(3))
+                .is_none(),
+            "所有 Open 源都被 skip 时不能绕过排除列表"
+        );
+    }
+
     /// ② 冷却到期进入 HalfOpen，并且同一个源只放行一个探测。
     #[test]
     fn cooldown_expires_into_half_open_and_only_one_probe() {
