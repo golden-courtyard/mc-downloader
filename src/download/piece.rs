@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::scheduler::PieceJob;
+use crate::source::SourceFailure;
 
 use super::{
     PieceCtx, RangeUnsupported, SourcesExhausted, StallGuard, reject_unrequested_encoding,
@@ -196,10 +197,11 @@ pub(super) async fn fetch_piece(
     let resp = req
         .send()
         .await
-        .inspect_err(|_| pool.record_failure(idx, epoch))?;
+        .inspect_err(|_| pool.record_failure(idx, epoch, SourceFailure::Transport))?;
 
     // #10 第 2 项：未经请求的压缩 ⇒ 拒绝（否则写出内容错误的文件，而没 sha1 时没人能发现）
-    reject_unrequested_encoding(&resp).inspect_err(|_| pool.record_failure(idx, epoch))?;
+    reject_unrequested_encoding(&resp)
+        .inspect_err(|_| pool.record_failure(idx, epoch, SourceFailure::Protocol))?;
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         let status = resp.status();
         if status == reqwest::StatusCode::OK {
@@ -215,7 +217,7 @@ pub(super) async fn fetch_piece(
             //
             // 而且 416 的 `Content-Range` 往往带 `bytes */N`（RFC 9110 §14.4）——
             // N 就是**远端当前长度**。把它写进错误里，用户不用再自己去 HEAD 一次。
-            pool.record_failure(idx, epoch);
+            pool.record_failure(idx, epoch, SourceFailure::Protocol);
             let actual = resp
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
@@ -241,7 +243,7 @@ pub(super) async fn fetch_piece(
             // 那条路经我们已经当降级处理了。412 是**防御性**分支：有些服务器/代理把验证器当硬前置条件。
             // 不管哪种，含义都是"远端对象变了"—— 别报成"不支持 Range"。
             // 开着 `--if-range` 时才会走到这；没开就是源自己发的怪状态码。
-            pool.record_failure(idx, epoch);
+            pool.record_failure(idx, epoch, SourceFailure::Protocol);
             anyhow::bail!(
                 "服务器回 412（前置条件不满足）：远端文件在下载期间被替换 —— \
                  我们发的验证器已过期。\n\
@@ -249,7 +251,7 @@ pub(super) async fn fetch_piece(
                  （本次请求 bytes={req_start}-{req_end_incl}）"
             );
         }
-        pool.record_failure(idx, epoch);
+        pool.record_failure(idx, epoch, SourceFailure::Transport);
         anyhow::bail!("服务器不支持 Range（HTTP {status}），无法分片: {url}");
     }
 
@@ -263,12 +265,12 @@ pub(super) async fn fetch_piece(
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .ok_or_else(|| anyhow::anyhow!("服务器未返回 Content-Range（206 必须带它）: {url}"))
-        .inspect_err(|_| pool.record_failure(idx, epoch))?
+        .inspect_err(|_| pool.record_failure(idx, epoch, SourceFailure::Protocol))?
         .to_str()
         .with_context(|| format!("Content-Range 不是合法 ASCII: {url}"))
-        .inspect_err(|_| pool.record_failure(idx, epoch))?;
+        .inspect_err(|_| pool.record_failure(idx, epoch, SourceFailure::Protocol))?;
     if let Err(e) = check_content_range(cr, req_start, req_end_incl, expect_total) {
-        pool.record_failure(idx, epoch);
+        pool.record_failure(idx, epoch, SourceFailure::Protocol);
         return Err(e)
             .with_context(|| format!("分片 {} 的 Content-Range 校验失败: {url}", pj.piece_idx));
     }
@@ -299,10 +301,11 @@ pub(super) async fn fetch_piece(
     let mut progress_bytes = 0u64;
     let mut progress_started = Instant::now();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.inspect_err(|_| pool.record_failure(idx, epoch))?;
+        let chunk =
+            chunk.inspect_err(|_| pool.record_failure(idx, epoch, SourceFailure::Transport))?;
         stall
             .note(chunk.len() as u64)
-            .inspect_err(|_| pool.record_failure(idx, epoch))?;
+            .inspect_err(|_| pool.record_failure(idx, epoch, SourceFailure::Transport))?;
         // 限速点：分片 worker 也过同一个令牌桶 ⇒ 总带宽是全局上限，不是每连接各一份
         pg.add_throttled(chunk.len() as u64).await;
         buf.extend_from_slice(&chunk);
@@ -323,7 +326,7 @@ pub(super) async fn fetch_piece(
         );
     }
     if buf.len() != expect {
-        pool.record_failure(idx, epoch);
+        pool.record_failure(idx, epoch, SourceFailure::Protocol);
         anyhow::bail!(
             "分片 {} 长度不符: {} != {}",
             pj.piece_idx,
