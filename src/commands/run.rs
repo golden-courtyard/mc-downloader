@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,10 @@ use crate::{config, download, fabric, forge, neoforge, pack, url_list, vanilla, 
 
 const RESUME_VERSION: u32 = 1;
 const RESUME_ID_HEX_LEN: usize = 16;
+/// 完成标记最多攒够这么多条就落盘。
+const RESUME_FLUSH_EVERY: usize = 32;
+/// 完成标记最长攒这么久就落盘；后台 ticker 与完成回调都会检查。
+const RESUME_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 任务级续跑开关。`Off` 完全不读、不写 `.resume.json`。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,10 +107,17 @@ struct ResumeStore {
     data: ResumeFile,
     active: BTreeSet<String>,
     write_warned: bool,
+    dirty: bool,
+    completed_since_flush: usize,
+    last_flush: Instant,
 }
 
 impl ResumeStore {
     fn load(path: &Path, active: BTreeSet<String>) -> Self {
+        Self::load_at(path, active, Instant::now())
+    }
+
+    fn load_at(path: &Path, active: BTreeSet<String>, now: Instant) -> Self {
         let data = match load_resume_file(path) {
             Ok(data) => data,
             Err(e) => {
@@ -122,21 +133,58 @@ impl ResumeStore {
             data,
             active,
             write_warned: false,
+            dirty: false,
+            completed_since_flush: 0,
+            last_flush: now,
         }
     }
 
     fn record_completed(&mut self, identity: String, outputs: Vec<ResumeOutput>) {
+        self.record_completed_at(identity, outputs, Instant::now());
+    }
+
+    /// `now` 只由测试注入：生产路径使用 [`Instant::now`]，便于确定性地验证节流。
+    fn record_completed_at(&mut self, identity: String, outputs: Vec<ResumeOutput>, now: Instant) {
         if outputs.is_empty() {
             return;
         }
         let active = self.active.clone();
         self.data.tasks.retain(|id, _| active.contains(id));
         self.data.tasks.insert(identity, ResumeTask { outputs });
-        if let Err(e) = self.persist()
-            && !self.write_warned
+        self.dirty = true;
+        self.completed_since_flush = self.completed_since_flush.saturating_add(1);
+        self.flush_if_due(now);
+    }
+
+    fn flush_if_due(&mut self, now: Instant) {
+        if self.dirty
+            && (self.completed_since_flush >= RESUME_FLUSH_EVERY
+                || now.saturating_duration_since(self.last_flush) >= RESUME_FLUSH_INTERVAL)
         {
-            self.write_warned = true;
-            eprintln!("[!] 任务续跑记录写入失败（不影响下载结果，后续也不再重复提示）: {e}");
+            self.flush_at(now);
+        }
+    }
+
+    /// 正常退出必须调用；不清空 `data`，只把当前内存快照原子落盘。
+    fn flush(&mut self) {
+        self.flush_at(Instant::now());
+    }
+
+    fn flush_at(&mut self, now: Instant) {
+        if !self.dirty {
+            return;
+        }
+        match self.persist() {
+            Ok(()) => {
+                self.dirty = false;
+                self.completed_since_flush = 0;
+                self.last_flush = now;
+            }
+            Err(e) if !self.write_warned => {
+                self.write_warned = true;
+                eprintln!("[!] 任务续跑记录写入失败（不影响下载结果，后续也不再重复提示）: {e}");
+            }
+            Err(_) => {}
         }
     }
 
@@ -542,13 +590,38 @@ pub async fn execute_with_options(
     } else {
         None
     };
+    // 250 ms 窗口不能只靠“下一条完成”触发；任务恰好卡住时也要把已积累的
+    // 完整标记落盘。ticker 只读内存快照，真正写盘仍是原子临时文件 + rename。
+    let resume_flusher = resume_store.as_ref().map(|store| {
+        let store = Arc::clone(store);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(RESUME_FLUSH_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await; // interval 的第一次 tick 立即返回，不是 250 ms 到期。
+            loop {
+                ticker.tick().await;
+                store.lock().await.flush_if_due(Instant::now());
+            }
+        })
+    });
+
     // 一次 run 的所有任务共用同一连接池。`client()` 只读取批次级的 proxy 与
     // timeout_secs；重试、限速、并发、分片等逐任务参数不参与客户端构造。
     // 逐任务 timeout 仍用于停滞检测，但 TLS/建连/读超时统一按批次级设置。
     let result = match download::client(options.opts) {
-        Ok(client) => execute_inner(tasks, &options, resume_store, &client).await,
+        Ok(client) => execute_inner(tasks, &options, resume_store.clone(), &client).await,
         Err(e) => Err(e),
     };
+
+    // 成功和失败返回前都必须 flush；先停 ticker，避免它与最后一次写盘抢锁。
+    if let Some(flusher) = resume_flusher {
+        flusher.abort();
+        let _ = flusher.await;
+    }
+    if let Some(store) = &resume_store {
+        store.lock().await.flush();
+    }
+
     let total_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
     // 失败也要写：ok=false + error_class 才是"事后能回答哪类错误多"的前提。
