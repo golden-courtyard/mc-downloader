@@ -28,3 +28,4 @@ GitHub 于 2026-12-03 公开预览 SHA-256 对象格式仓库。本仓原为 SHA
 - Git 不能在新旧仓之间 push/fetch：旧本地 clone 不可再对新远端 fetch/push；新 clone 自动使用 SHA-256。
 - 已发布 release 的公开下载 URL 仍为 `golden-courtyard/mc-downloader/releases/download/<tag>/<asset>`，资产字节与 SHA-256 digest 不变；Release workflow 对未来的新 tag 仍按原流程构建并上传。
 - 2026-12-24 迁移时 GitHub 仍标注 SHA-256 仓库为 public preview；第三方客户端的兼容性未在本仓范围重新验证。
+- 验证（2026-12-24）：Actions 重新启用后，推送迁移文档提交 `da829be82531e3b078403850d73fcb68c5b8bf3ed9a44cd67a6021eb05589a38` 触发了 CI（run 51433097741：check、check-windows、msrv 全部 success）与 CodeQL（run 51433097778：analyze success）；没有生成旧 tag 的 Release 运行，已重建的资产未被覆盖。
