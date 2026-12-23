@@ -357,7 +357,7 @@ async fn main() -> Result<()> {
         timeout_secs: args.timeout,
         max_speed: args.max_speed.clone(),
         motw: args.no_motw.then_some(false),
-        // 命令行与脚本都不承载源：源属于"这台机器上有什么"（issue #15）
+        // 命令行与脚本都不承载源：源属于"这台机器上有什么"（issue #14）
         source: settings::SourceSettings::default(),
     };
     let mut merged = settings::merge(&[("cli", &cli_layer), ("config", &loaded.settings)], &dflt);

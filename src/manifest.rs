@@ -44,7 +44,7 @@ impl Ver {
     }
 }
 
-/// `url` 是用户配的版本清单地址（`[source].metadata`）。**没有默认值**（issue #15）。
+/// `url` 是用户配的版本清单地址（`[source].metadata`）。**没有默认值**（issue #14）。
 pub async fn fetch(client: &reqwest::Client, url: &str) -> Result<Manifest> {
     Ok(client
         .get(url)

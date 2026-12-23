@@ -36,7 +36,7 @@ HTTP 读流中断/长度不符的失败只由具体失败出口记录一次；�
 `Closed -> Open -> HalfOpen（放行 epoch 1）-> Closed`，64 MiB 成品 SHA1 通过。该冒烟证明
 状态迁移可达，不等价于真实公网间歇故障的长时验证。
 
-默认 `threshold = 1`、`cooldown = 2s` 暂保持不变，但它们是**未实测值，待 issue #32**。
+默认 `threshold = 1`、`cooldown = 2s` 暂保持不变，但它们是**未实测值，待 issue #28**。
 代码注释不再声称“阈值 3 永远触发不了”；单源高并发在飞请求时，阈值 3 存在可触发反例。
 
 ## Alternatives considered

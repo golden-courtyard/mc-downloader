@@ -771,7 +771,7 @@ async fn run_one_task(
     collect_resume_outputs: bool,
 ) -> Result<Vec<ResumeOutput>> {
     // **按需解析**：generic 任务（url / urls_file）不需要任何源，
-    // 没有配置的机器上它们必须照常能跑（issue #15 的验收之一）
+    // 没有配置的机器上它们必须照常能跑（issue #14 的验收之一）
     let need_src = || Sources::resolve(src_cfg, cfg_path);
     // 逐任务覆盖：只影响这一个任务（优先级 CLI > 逐任务 > 脚本全局 > 用户配置 > 默认）
     let tuned = apply_tune(opts, &task.tune())?;

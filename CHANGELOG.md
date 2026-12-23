@@ -78,7 +78,7 @@ CI 在 alpha.1 的 ubuntu 上暴露了第一条（Windows 因分片顺序侥幸�
 - **`--json-progress`**（#25）：结构化进度流。每行一个 JSON 对象写到 stdout，
   字段 `v/task/done/total/speed/eta/state`，数值为原始字节；该模式下不再输出人类进度行，
   错误仍走 stderr；默认输出逐字不变。`0.7.0` 起 Arke 以此对接（哈希定能力，版本只做展示）。
-- **`verify` 子命令**（#11）：MotW（`Zone.Identifier` 三态）、SHA1/SHA256 哈希复核、文件名风险
+- **`verify` 子命令**（#12）：MotW（`Zone.Identifier` 三态）、SHA1/SHA256 哈希复核、文件名风险
   （双扩展名/Windows 保留名/控制字符/尾点空格）；退出码 `0` 全过 / `1` 发现问题 / `2` 用法错误。
   不调用杀软、不联网。
 - **多哈希并存**（#20）：描述符与 Job 支持可选 `sha256`，声明哪个验哪个，两个都给就都验；

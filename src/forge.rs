@@ -93,7 +93,7 @@ pub fn pick_promo_version(json: &str, mc: &str) -> Result<String> {
 /// 防的是「install_profile 被篡改 / 上游变更，某个 library 的 url 指向别处」
 /// —— 我们不希望自己变成一个「照着任意 URL 下载」的执行器。
 ///
-/// **白名单从配置推出，不写死一份**（issue #15）：写死的话，用户把自己的镜像填进 `[source]` 之后，
+/// **白名单从配置推出，不写死一份**（issue #14）：写死的话，用户把自己的镜像填进 `[source]` 之后，
 /// installer 给的库地址会被我们自己的白名单拒掉 —— 那是"配置生效了一半"的典型坑。
 pub fn is_allowed_host(url: &str, allowed: &[String]) -> bool {
     let Some(host) = crate::settings::Sources::host_of(url) else {

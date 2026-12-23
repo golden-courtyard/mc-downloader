@@ -48,7 +48,7 @@ pub struct Settings {
     pub max_speed: Option<String>,
     /// 是否给可执行文件打 MotW
     pub motw: Option<bool>,
-    /// 下载源。**本工具不内置任何源**（issue #15）
+    /// 下载源。**本工具不内置任何源**（issue #14）
     #[serde(default)]
     pub source: SourceSettings,
 }
@@ -59,7 +59,7 @@ pub struct Settings {
 /// 而是「第三方工具内置下载功能客观上存在绕过官方正版验证的可能」。本工具与它相邻，
 /// 所以采取了 community 已验证可行的形态：**把"知道去哪下"从工具移到用户**。
 ///
-/// 三条硬要求（issue #15）：① 默认配置里没有任何源地址；② 代码里没有"没配就用这个"的兜底；
+/// 三条硬要求（issue #14）：① 默认配置里没有任何源地址；② 代码里没有"没配就用这个"的兜底；
 /// ③ 不做自动发现（不探测、不尝试常见地址）。**第 ② 条最容易被漏** ——
 /// 任何一处 `unwrap_or("https://…")` 都会让整个决策失效。
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -81,7 +81,7 @@ pub struct SourceSettings {
 
 /// 解析后的源集合：**全部必填**。
 ///
-/// 缺失时的报错必须是**明确的指引**，不是"下载失败"（issue #15 §2）：
+/// 缺失时的报错必须是**明确的指引**，不是"下载失败"（issue #14 §2）：
 /// 告诉用户去哪儿填，并提醒「只想下单个文件用 fetch，不需要源」。
 #[derive(Debug, Clone)]
 pub struct Sources {
@@ -148,7 +148,7 @@ impl Sources {
     }
 }
 
-/// 缺源时的统一文案。**不要**在这里塞任何具体地址（那条判据见 issue #15）。
+/// 缺源时的统一文案。**不要**在这里塞任何具体地址（那条判据见 issue #14）。
 fn missing_source_msg(key: &str, cfg_path: Option<&Path>) -> String {
     let where_ = match cfg_path {
         Some(p) => format!("请先在 {} 的 [source] 段填写 `{key}` 地址。", p.display()),
@@ -159,7 +159,7 @@ fn missing_source_msg(key: &str, cfg_path: Option<&Path>) -> String {
     };
     format!(
         "未配置下载源（`[source].{key}`）。\n\
-         \x20 本工具不内置任何源地址 —— 这是刻意的（issue #15）。\n\
+         \x20 本工具不内置任何源地址 —— 这是刻意的（issue #14）。\n\
          \x20 {where_}\n\
          \x20 只想下单个文件？`mc-downloader fetch <url> -d <dir>` 不需要任何源。"
     )

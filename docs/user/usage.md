@@ -47,7 +47,7 @@ mc-downloader.exe fetch "<URL>" -d "<目录>" --piece-conns 16
 
 ---
 
-## 源：必须先自己配（issue #15）
+## 源：必须先自己配（issue #14）
 
 **本工具不内置任何下载源**，官方或第三方都不内置。vanilla / 
 run / pack 都要先有源，
@@ -55,7 +55,7 @@ run / pack 都要先有源，
 
 ```
 Error: 未配置下载源（[source].metadata）。
-  本工具不内置任何源地址 —— 这是刻意的（issue #15）。
+  本工具不内置任何源地址 —— 这是刻意的（issue #14）。
   请先在 <配置文件> 的 [source] 段填写 metadata 地址。
   只想下单个文件？mc-downloader fetch <url> -d <dir> 不需要任何源。
 ```
@@ -249,7 +249,7 @@ mc-downloader run my.toml --concurrency 8      # 等价
 | `--max-speed <5M>` | 不限 | **全局总带宽**，不是每连接一份 |
 | `--if-range` | 关 | 分片带 `If-Range`：远端中途被换掉时**立即降级成单流重下**，而不是把两代内容拼起来。见下 |
 
-**两个别名**：`--conns` = `--piece-conns`，`--jobs` = `--concurrency`（issue #14：想在 `fetch` 上临时调并发，
+**两个别名**：`--conns` = `--piece-conns`，`--jobs` = `--concurrency`（issue #13：想在 `fetch` 上临时调并发，
 不必去改配置文件）。它们都是 `global = true`，写在子命令前后都行。
 
 ### `--if-range`：什么时候开
